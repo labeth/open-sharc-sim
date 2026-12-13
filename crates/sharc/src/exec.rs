@@ -17,6 +17,7 @@ use crate::float::Rnd;
 use crate::mem::{self, CoreSide, MemWrite, SharcBus, Space, Width};
 use crate::pe::{self, PeWrites};
 use crate::regs::{astat as A, ivt, mode1 as M1, mode2 as M2, stky as S, sysctl as SC};
+use sharc_isa::machine::Extra;
 use sharc_isa::{Addr, Cond, Insn, Kind, Move, MoveReg, Op, Target, Ureg};
 use sim_core::Ps;
 use std::collections::{BTreeSet, HashMap};
@@ -2590,7 +2591,7 @@ impl Sharc {
         for &RegW { reg, val } in p.regw.iter() {
             self.core.ureg_write(RegW { reg, val }, &mut self.side, bus);
             if is_mode_reg(reg) {
-                self.cost.mode += 1;
+                self.cost.mode += self.machine().extra(Extra::ModeWrite);
             }
         }
         for &(ix, v) in p.dag_upd.iter() {
@@ -2983,7 +2984,7 @@ impl Sharc {
             );
         }
         if is_mode_reg(dst) {
-            self.cost.mode += 1;
+            self.cost.mode += self.machine().extra(Extra::ModeWrite);
         }
         self.core.dag_written[0][(dst.group().wrapping_sub(1) & 3) as usize] |=
             if dst.is_dag() { 1 << dst.index() } else { 0 };
@@ -3005,9 +3006,7 @@ impl Sharc {
         if let (true, Some(c)) = (e.c.simd, sreg.complement()) {
             self.bit_op(BitAt { sreg: c, ..b }, true, bus);
         }
-        if is_mode_reg(sreg) {
-            self.cost.mode += 1;
-        }
+        self.cost.mode += sharc_isa::machine::bit_op_extra(self.machine(), (op, sreg, data));
     }
 
     // TRLC-LINKS: REQ-SIM-002
@@ -3654,7 +3653,11 @@ impl Sharc {
             self.core
                 .ureg_write(RegW { reg: d, val: vv }, &mut self.side, bus);
         }
-        u32::from(c.cx && is_mode_reg(x.dst))
+        if c.cx && is_mode_reg(x.dst) {
+            self.machine().extra(Extra::ModeWrite)
+        } else {
+            0
+        }
     }
 
     // TRLC-LINKS: REQ-SIM-002

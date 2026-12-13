@@ -4,7 +4,8 @@
 //! ("PRM") and the ADSP-2156x data sheet rev D ("DS-2156x"). The ADSP-2146x model does not use
 //! any of it.
 
-pub mod btb;
+/// The branch predictor, from the shared machine model.
+pub use sharc_isa::btb;
 pub mod bytes;
 pub mod cache;
 pub mod dmc;
@@ -65,7 +66,7 @@ impl PlusState {
             ext: Ext::default(),
             dp: None,
             hist: timing::Hist::default(),
-            btb: btb::Btb::default(),
+            btb: btb::Btb::new(&sharc_isa::machine::SharcPlus),
             shl1c_cfg: 0,
             shbtb_cfg: 0,
             mem_timing: ext::MemTiming::default(),

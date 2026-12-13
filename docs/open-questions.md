@@ -355,7 +355,8 @@ Sources: SHARC+ Core Programming Reference rev 1.5 ("PRM"), ADSP-2156x data shee
 2. **Stall rules not modelled yet**: table 4-42 rows on returns into loop ends,
    loop-stack changes before branches and CALL/RTS targets; table 4-35 row 3 (conditional store
    to load) and the DMA block conflict beyond the 2146x model; SREG/SYSCTL effect latency
-   (table 4-42 rows 6-7: the 2146x mode-write cost is kept); the "+1 with sign extension"
+   (table 4-42 rows 6-7 are charged as instruction costs from the shared model, 5 per
+   MODE1/MODE2 write and 0 for PEYEN alone, not as a distance-dependent stall); the "+1 with sign extension"
    notes of tables 4-38/4-40; ASTAT writes as condition source (+1); the
    restricted-sequence interrupt RINSEQI.
 3. **Overlapping stalls**: the tables give each hazard alone. Model: an instruction waits for

@@ -378,7 +378,7 @@ impl Sharc {
         if let Some(p) = self.plus.as_mut() {
             let cfg = p.shbtb_cfg;
             if cfg & ext::BTB_INVAL != 0 {
-                p.btb = crate::plus::btb::Btb::default();
+                p.btb = sharc_isa::btb::Btb::new(&sharc_isa::machine::SharcPlus);
             }
             p.btb.enabled = cfg & ext::BTB_DIS == 0;
         }

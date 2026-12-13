@@ -778,3 +778,29 @@ fn dmc_read_timing() {
         .iter()
         .any(|m| m.contains("DMC0 access before")));
 }
+
+// TRLC-LINKS: REQ-SIM-002, REQ-SIM-010
+/// Mode register writes cost what the shared machine model gives (PRM table 4-42 rows 6-7): a
+/// MODE1 bit set other than PEYEN 5 cycles beyond its issue cycle, PEYEN alone none.
+#[test]
+fn mode_writes_from_the_machine_model() {
+    use sharc_isa::insn::BitOp;
+    use sharc_isa::machine::{Extra, Machine, SharcPlus};
+    let m1 = sharc::regs::mode1::CBUFEN;
+    let peyen = sharc::regs::mode1::PEYEN;
+    let prog = [
+        nop(),
+        bit(BitOp::Set, Ureg::MODE1, m1),
+        nop(),
+        bit(BitOp::Set, Ureg::MODE1, peyen),
+        nop(),
+        nop(),
+    ];
+    let mut s = plus(&prog);
+    let cbuf = cycles_of(&mut s, 1);
+    let mut s = plus(&prog);
+    let simd = cycles_of(&mut s, 3);
+    assert_eq!(cbuf, 1 + u64::from(SharcPlus.extra(Extra::ModeWrite)));
+    assert_eq!(simd, 1 + u64::from(SharcPlus.extra(Extra::SimdModeToggle)));
+    assert_eq!((cbuf, simd), (6, 1));
+}
