@@ -42,6 +42,7 @@ abd = "abd"
 functio = "functio"
 inpu = "inpu"
 ands = "ands"
+siz = "siz"       # cache size field (ICASIZ/DMCASIZ, SHL1C_CFG)
 # short identifiers
 nd = "nd"
 nin = "nin"
