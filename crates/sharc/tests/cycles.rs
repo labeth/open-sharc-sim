@@ -19,7 +19,7 @@ fn costs(prog: &[u64]) -> Vec<(u32, Cost)> {
         }
     }));
     let mut bus = NullBus;
-    let end = CODE + prog.len() as u32 - 1;
+    let end = code_end(prog) - 1;
     while s.core.pc != end {
         s.step(&mut bus).unwrap();
     }

@@ -1874,7 +1874,7 @@ impl Sharc {
             Addr::Abs(a) => a,
             Addr::Post { i, .. } | Addr::PostImm { i, .. } => d.i[i as usize],
             Addr::Pre { i, m } => d.i[i as usize].wrapping_add(d.m[m as usize]),
-            Addr::PreImm { i, imm } => d.i[i as usize].wrapping_add(imm as u32),
+            Addr::PreImm { i, imm } => d.i[i as usize].wrapping_add(imm.cast_unsigned()),
         }
     }
 
@@ -2776,7 +2776,7 @@ impl Sharc {
         };
         let pc = e.at.pc;
         let f1 = self.plus_f1_do();
-        let end = pc.wrapping_add(rel as u32) & 0xFF_FFFF;
+        let end = pc.wrapping_add(rel.cast_unsigned()) & 0xFF_FFFF;
         let counted = self.load_loop_count(count, pc);
         let counter = counted || term == Cond::LCE;
         let len = end.wrapping_sub(pc);
@@ -2943,16 +2943,18 @@ impl Sharc {
         };
         match by.m {
             Some(m) => self.core.dag_update(is, self.core.dag.m[m as usize], true),
-            None if by.bitrev => Core::bitrev(self.core.dag.i[is].wrapping_add(by.imm as u32)),
+            None if by.bitrev => {
+                Core::bitrev(self.core.dag.i[is].wrapping_add(by.imm.cast_unsigned()))
+            }
             None if sh != 0 => {
                 let step = crate::core::DagStep {
-                    m: (by.imm as u32).wrapping_shl(sh),
+                    m: by.imm.cast_unsigned().wrapping_shl(sh),
                     l: self.core.dag.l[is].wrapping_shl(sh),
                     force_circ: true,
                 };
                 self.core.dag_step(is, step)
             }
-            None => self.core.dag_update(is, by.imm as u32, true),
+            None => self.core.dag_update(is, by.imm.cast_unsigned(), true),
         }
     }
 
@@ -3170,7 +3172,7 @@ impl Sharc {
     fn target(&self, pc: u32, t: Target) -> u32 {
         match t {
             Target::Abs(a) => a & 0xFF_FFFF,
-            Target::Rel(r) => pc.wrapping_add(r as u32) & 0xFF_FFFF,
+            Target::Rel(r) => pc.wrapping_add(r.cast_unsigned()) & 0xFF_FFFF,
             Target::Indirect { i, m } => {
                 self.core.dag.i[i as usize].wrapping_add(self.core.dag.m[m as usize]) & 0xFF_FFFF
             }
@@ -3732,8 +3734,13 @@ impl Sharc {
                 Some((i as usize, c.dag.m[m as usize])),
             ),
             Addr::Pre { i, m } => (c.dag.i[i as usize].wrapping_add(c.dag.m[m as usize]), None),
-            Addr::PostImm { i, imm } => (self.post_address(i), Some((i as usize, imm as u32))),
-            Addr::PreImm { i, imm } => (c.dag.i[i as usize].wrapping_add(imm as u32), None),
+            Addr::PostImm { i, imm } => (
+                self.post_address(i),
+                Some((i as usize, imm.cast_unsigned())),
+            ),
+            Addr::PreImm { i, imm } => {
+                (c.dag.i[i as usize].wrapping_add(imm.cast_unsigned()), None)
+            }
             Addr::Abs(a) => (a, None),
         }
     }

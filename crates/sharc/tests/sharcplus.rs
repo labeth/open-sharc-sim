@@ -214,9 +214,8 @@ fn dp_convert_and_multiply() {
     prog.push(dp("R8 = FIX F3:2"));
     prog.push(dp("F9 = CVT F3:2"));
     prog.push(dp("F11:10 = F3:2 * F7:6"));
-    let n = prog.len() as u32;
     let mut s = plus(&prog);
-    run_to(&mut s, CODE + n, 40);
+    run_to(&mut s, code_end(&prog), 40);
     let got = (fx(&s, 8) as i32, f32::from_bits(fx(&s, 9)), pair(&s, 10));
     assert_eq!(got, (-8, -7.75, -23.25));
 }
@@ -230,7 +229,7 @@ fn on_bytes(prog: &[u64]) -> sharc::Sharc {
     p.extend_from_slice(prog);
     let mut s = plus(&p);
     s.side.mem.write(0xC_0001, Width::W32, 0x8182_7F03).unwrap();
-    run_to(&mut s, CODE + p.len() as u32, 40);
+    run_to(&mut s, code_end(&p), 40);
     assert!(s.side.unimpl.is_empty(), "{:?}", s.side.unimpl);
     s
 }
@@ -303,7 +302,7 @@ fn byte_word_pointer_conversion() {
         conv(b5_w2b), // B5 = W2B(B5)
     ];
     let mut s = plus(&prog);
-    run_to(&mut s, CODE + prog.len() as u32, 20);
+    run_to(&mut s, code_end(&prog), 20);
     let d = &s.core.dag;
     assert_eq!((d.i[3], d.i[4]), (0x000C_0002, 0x0030_0008));
     assert_eq!((d.b[5], d.i[5]), (0x0030_0040, 0x1234));
@@ -623,7 +622,7 @@ fn byte_space_bit_reversed() {
     ];
     let mut s = plus(&prog);
     s.side.mem.write(0xC_0001, Width::W32, 0x8182_7F03).unwrap();
-    run_to(&mut s, CODE + prog.len() as u32, 40);
+    run_to(&mut s, code_end(&prog), 40);
     assert!(s.side.unimpl.is_empty(), "{:?}", s.side.unimpl);
     assert_eq!((fx(&s, 0), fx(&s, 4)), (0x7F, 0x8182_7F03));
     assert_eq!(s.core.dag.i[0], B.reverse_bits() + 2);
@@ -725,7 +724,7 @@ fn icache_keeps_code_until_invalidated() {
     let second = run_to(&mut s, CODE + 5, 40);
     run_to(&mut s, CODE + 7, 40);
     let inval = cycles_of(&mut s, 7);
-    run_to(&mut s, CODE + prog.len() as u32, 80);
+    run_to(&mut s, code_end(&prog), 80);
     assert!(s.side.unimpl.is_empty(), "{:?}", s.side.unimpl);
     assert_eq!((fx(&s, 3), fx(&s, 5), fx(&s, 4)), (1, 1, 2));
     // the first call waits for the line fill; the BTB also learns the call and return

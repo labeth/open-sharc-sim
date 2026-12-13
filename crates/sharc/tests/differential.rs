@@ -21,6 +21,13 @@ impl Rng {
     fn below(&mut self, n: u64) -> u64 {
         self.next() % n
     }
+    /// `below(n)` as the integer type it is used as (`n` fits that type).
+    fn pick<T: TryFrom<u64>>(&mut self, n: u64) -> T
+    where
+        T::Error: std::fmt::Debug,
+    {
+        T::try_from(self.below(n)).expect("below(n) fits the type of n")
+    }
 }
 
 /// Circular buffer of index register `k`: (base, length). DAG1 and DAG2 registers are spread
@@ -128,7 +135,7 @@ fn dag_load(r: &mut Rng, dst: Ureg) -> Option<Kind> {
     let data = match dst.group() {
         1 => {
             let (b, l) = buffer(dst.index());
-            b + r.below(l as u64) as u32
+            b + r.pick::<u32>(l as u64)
         }
         2 => small_m(r),
         _ => return None,
@@ -138,7 +145,7 @@ fn dag_load(r: &mut Rng, dst: Ureg) -> Option<Kind> {
 
 /// A modifier value: -7..=7.
 fn small_m(r: &mut Rng) -> u32 {
-    (r.below(2 * MAX_M as u64 - 1) as i32 - (MAX_M - 1)) as u32
+    (r.pick::<i32>(2 * MAX_M as u64 - 1) - (MAX_M - 1)).cast_unsigned()
 }
 
 /// Kinds kept as decoded: plain, NOP, data register loads and moves, small modifies.
@@ -289,7 +296,7 @@ impl Gen<'_> {
             blen,
             off,
         };
-        TRAFFIC[self.r.below(11) as usize](self, &regs);
+        TRAFFIC[self.r.pick::<usize>(11)](self, &regs);
     }
 
     /// A pointer stored, then loaded back through a post-modified index register; sometimes
@@ -399,9 +406,9 @@ impl Gen<'_> {
     /// A counter loop; bodies of 1, 2 and 3+ instructions take different paths (PGR 4-60).
     fn counter_loop(&mut self, depth: u32) {
         let n = if self.long {
-            2 + self.r.below(300) as u16
+            2 + self.r.pick::<u16>(300)
         } else {
-            1 + self.r.below(6) as u16
+            1 + self.r.pick::<u16>(6)
         };
         let at = self.p.len();
         self.p.push(placeholder());
@@ -426,7 +433,7 @@ impl Gen<'_> {
             Cond(16),
             Cond(17),
         ];
-        let c = conds[self.r.below(conds.len() as u64) as usize];
+        let c = conds[self.r.pick::<usize>(conds.len() as u64)];
         let at = self.p.len();
         self.p.push(placeholder());
         for _ in 0..1 + self.r.below(5) {
@@ -455,9 +462,9 @@ impl Gen<'_> {
     fn forward_jump(&mut self) {
         let (c, rel, kind) = jump_kind(self.r);
         let skip = match kind {
-            Jk::Plain => 1 + self.r.below(4) as usize,
+            Jk::Plain => 1 + self.r.pick::<usize>(4),
             // the target index counts the I/M loads before an indirect jump
-            _ => 3 + self.r.below(3) as usize,
+            _ => 3 + self.r.pick::<usize>(3),
         };
         let to = self.p.len() + skip;
         let to = match kind {
@@ -510,7 +517,7 @@ impl Gen<'_> {
                 self.p.push(c);
             }
             let rel = off(&self.p, at, self.p.len() - 1);
-            self.p[at] = code(do_lce(2 + self.r.below(400) as u16, rel));
+            self.p[at] = code(do_lce(2 + self.r.pick::<u16>(400), rel));
         }
     }
 }
@@ -520,14 +527,14 @@ fn jump_kind(r: &mut Rng) -> (Cond, bool, Jk) {
     let c = if r.below(3) == 0 {
         Cond::TRUE
     } else {
-        Cond(r.below(32) as u8)
+        Cond(r.pick::<u8>(32))
     };
     let rel = r.below(2) == 0;
     let kind = match r.below(4) {
         0 => Jk::Plain,
         1 => Jk::Db,
         2 => Jk::Cjump,
-        _ => Jk::Indirect(8 + r.below(8) as u8, 8 + r.below(8) as u8),
+        _ => Jk::Indirect(8 + r.pick::<u8>(8), 8 + r.pick::<u8>(8)),
     };
     // CJUMP is unconditional here
     let c = if kind == Jk::Cjump { Cond::TRUE } else { c };
@@ -729,7 +736,7 @@ fn random_dags(r: &mut Rng, s: &mut Sharc) {
         let d = &mut s.core.dag;
         d.b[k as usize] = b;
         d.l[k as usize] = if r.below(4) == 0 { 0 } else { l };
-        d.i[k as usize] = b + r.below(l as u64) as u32;
+        d.i[k as usize] = b + r.pick::<u32>(l as u64);
         d.m[k as usize] = small_m(r);
     }
 }
@@ -778,7 +785,7 @@ fn random_modes(r: &mut Rng, s: &mut Sharc) {
         sharc::regs::mode2::CAFRZ,
         sharc::regs::mode2::EXTCADIS,
     ];
-    if let Some(&b) = m2.get(r.below(6) as usize) {
+    if let Some(&b) = m2.get(r.pick::<usize>(6)) {
         s.core.mode2 |= b;
     }
 }
@@ -844,7 +851,7 @@ fn pair(r: &mut Rng, place: u32, case: &Case) -> Pair {
             .collect();
         for _ in 0..1 + r.below(3) {
             a.breakpoints
-                .insert(addrs[r.below(addrs.len() as u64) as usize]);
+                .insert(addrs[r.pick::<usize>(addrs.len() as u64)]);
         }
     }
     let mut b = a.clone();
@@ -1200,7 +1207,7 @@ fn memory_poll_loops_fast_forward_exactly() {
     }
     for (dag, counting) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut prog = vec![li(Ureg::i(0), DATA), li(Ureg::m(0), 0)];
-        let top = CODE + prog.len() as u32;
+        let top = code_end(&prog);
         prog.push(if dag {
             mem3((T, Op::None), DM_READ, (Ureg::r(0), post(0, 0)))
         } else {
@@ -1273,7 +1280,7 @@ fn delay_loops_fast_forward_exactly() {
         (0x7FFF_FFF0, 0x1000_0000),
     ] {
         let mut prog = vec![li(Ureg::r(0), n), li(Ureg::r(1), d), nop()];
-        let top = CODE + prog.len() as u32;
+        let top = code_end(&prog);
         prog.push(comp(alu(AluOp::Sub, [0, 0, 1])));
         prog.push(jump(Cond(18), JUMP, top)); // IF GT
         prog.push(idle());

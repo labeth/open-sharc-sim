@@ -24,7 +24,7 @@ fn pm_costs(mode2: u32, flush: bool) -> Vec<u32> {
         nop(),
         nop(),
     ];
-    let top = CODE + prog.len() as u32;
+    let top = code_end(&prog);
     prog.push(dual(Op::None, (false, 0, 0, 0), (false, 8, 8, 1)));
     if flush {
         prog.push(stack(StackOps {

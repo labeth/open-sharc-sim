@@ -79,7 +79,7 @@ fn ceil_cycles(ps: Ps) -> u64 {
 fn run(prog: &[u64], bus: &mut Ddr2Bus) -> (u64, sharc::Sharc) {
     let mut s = machine(prog);
     s.side.ext = Some(Box::new(Ddr2X16::default()));
-    let end = CODE + prog.len() as u32;
+    let end = code_end(prog);
     let mut c = 0;
     for _ in 0..10_000 {
         if s.core.pc == end {
@@ -102,7 +102,7 @@ fn baseline(prog: &[u64]) -> u64 {
     }
     let mut s = machine(prog);
     s.side.ext = Some(Box::new(Ddr2X16::default()));
-    let end = CODE + prog.len() as u32;
+    let end = code_end(prog);
     let mut c = 0;
     while s.core.pc != end {
         c += s.step(&mut Zero).unwrap() as u64;

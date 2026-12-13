@@ -299,8 +299,8 @@ impl sharc::ExtMem for VisaExt {
         )
     }
     fn write(&mut self, a: u32, _w: Width, v: u64) -> bool {
-        self.u.insert(2 * a, v as u16);
-        self.u.insert(2 * a + 1, (v >> 16) as u16);
+        self.u.insert(2 * a, (v & 0xFFFF) as u16);
+        self.u.insert(2 * a + 1, ((v >> 16) & 0xFFFF) as u16);
         true
     }
     fn fetch(&mut self, a: u32, _visa: bool) -> Option<u64> {
@@ -344,7 +344,11 @@ fn call_db_return_address_in_external_visa() {
     );
     let mut ext = VisaExt::default();
     let base = 0x60_0010u32;
-    let mut parcels = vec![(call >> 32) as u16, (call >> 16) as u16, call as u16];
+    let mut parcels = vec![
+        ((call >> 32) & 0xFFFF) as u16,
+        ((call >> 16) & 0xFFFF) as u16,
+        (call & 0xFFFF) as u16,
+    ];
     parcels.extend([sc(5, 1, 1), sc(5, 1, 1), sc(5, 2, 2), 0x0001]);
     for (k, p) in parcels.iter().enumerate() {
         ext.u.insert(base + k as u32, *p);

@@ -179,6 +179,16 @@ pub struct SysMem {
     dmc_bytes: u32,
 }
 
+impl std::fmt::Debug for SysMem {
+    // TRLC-LINKS: REQ-SIM-104
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SysMem")
+            .field("dmc_bytes", &self.dmc_bytes)
+            .field("dmc_pages", &self.dmc.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Default for SysMem {
     // TRLC-LINKS: REQ-SIM-104
     fn default() -> Self {
@@ -262,7 +272,7 @@ impl SysMem {
                 off: p.off + 2 * i,
                 ..p
             };
-            self.set_unit(q, (v >> (16 * i)) as u16)
+            self.set_unit(q, ((v >> (16 * i)) & 0xFFFF) as u16)
         })
     }
 

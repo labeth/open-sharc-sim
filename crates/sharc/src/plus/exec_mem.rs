@@ -239,8 +239,8 @@ impl Sharc {
             let w = sysmem::nw_of_byte(b + 4 * k)
                 .and_then(|a| self.side.ext.as_mut()?.read(a, Width::W32))
                 .unwrap_or(0);
-            u[2 * k as usize] = w as u16;
-            u[2 * k as usize + 1] = (w >> 16) as u16;
+            u[2 * k as usize] = (w & 0xFFFF) as u16;
+            u[2 * k as usize + 1] = ((w >> 16) & 0xFFFF) as u16;
         }
         u
     }

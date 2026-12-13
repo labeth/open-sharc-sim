@@ -14,6 +14,7 @@ use crate::regs::{astat as A, stky as S};
 use sharc_isa::dp::DpOp;
 
 /// One 64-bit operation on one PE (the state before the instruction).
+#[derive(Debug)]
 pub struct Ctx<'a> {
     pub pe: &'a Pe,
     pub op: DpOp,

@@ -608,7 +608,7 @@ fn ring_entry(ctx: &crate::jit::Ctx, n: usize, q: u64) -> (u64, u64) {
 /// The modifier of a fast move.
 fn move_md(m: &FMove, d: &crate::core::Dag) -> u32 {
     if m.m == 0xFF {
-        m.imm as u32
+        m.imm.cast_unsigned()
     } else {
         d.m[m.m as usize]
     }
@@ -634,7 +634,7 @@ impl GuardScan {
                 .flatten()
                 .for_each(|m| self.add_move(m, move_md(m, d))),
             Shape::Modify { is, id, m, imm } => {
-                self.add_modify((is, id), m.map_or(imm as u32, |m| d.m[m as usize]))
+                self.add_modify((is, id), m.map_or(imm.cast_unsigned(), |m| d.m[m as usize]))
             }
             _ => {}
         }
@@ -696,7 +696,7 @@ fn steps_below(req: &GuardReg, d: &crate::core::Dag, l: u32) -> bool {
             .filter(|m| m.i == req.r)
             .all(|m| small(move_md(m, d))),
         Shape::Modify { is, m, imm, .. } if is == req.r => {
-            small(m.map_or(imm as u32, |m| d.m[m as usize]))
+            small(m.map_or(imm.cast_unsigned(), |m| d.m[m as usize]))
         }
         _ => true,
     })
@@ -1746,7 +1746,7 @@ impl Sharc {
                 self.fast_compute(x, (true, x.simd));
                 let md = match m {
                     Some(m) => self.core.dag.m[m as usize],
-                    None => imm as u32,
+                    None => imm.cast_unsigned(),
                 };
                 let v = self.core.dag_update(is as usize, md, true);
                 self.core.dag.i[id as usize] = v;
@@ -2282,7 +2282,7 @@ impl Sharc {
     #[inline]
     fn md(&self, m: &FMove) -> u32 {
         if m.m == 0xFF {
-            m.imm as u32
+            m.imm.cast_unsigned()
         } else {
             self.core.dag.m[m.m as usize]
         }

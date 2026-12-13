@@ -55,8 +55,8 @@ impl PlusAddr {
         let (base, modv, post, ireg) = match mv.addr {
             Addr::Post { i, m } => (ix(i), md(m), true, Some(i)),
             Addr::Pre { i, m } => (ix(i), md(m), false, Some(i)),
-            Addr::PostImm { i, imm } => (ix(i), imm as u32, true, Some(i)),
-            Addr::PreImm { i, imm } => (ix(i), imm as u32, false, Some(i)),
+            Addr::PostImm { i, imm } => (ix(i), imm.cast_unsigned(), true, Some(i)),
+            Addr::PreImm { i, imm } => (ix(i), imm.cast_unsigned(), false, Some(i)),
             Addr::Abs(a) => (a, 0, false, None),
         };
         PlusAddr {

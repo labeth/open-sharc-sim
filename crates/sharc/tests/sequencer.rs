@@ -53,7 +53,7 @@ fn arithmetic_loop_condition_in_last_three_gives_one_more_pass() {
     run_to(&mut s, CODE + 8, 1000);
     // R5 hits 0 on pass 3 at the loop end; one more pass follows
     assert_eq!(s.reg(Ureg::i(1)), 4);
-    assert_eq!(fx(&s, 5), (-1i32) as u32);
+    assert_eq!(fx(&s, 5), (-1i32).cast_unsigned());
 }
 
 // TRLC-LINKS: REQ-SIM-002
