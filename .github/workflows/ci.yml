@@ -1,0 +1,214 @@
+# CI: Rust (fmt, clippy -D warnings, test), static analysis (scripts/lint.sh) and dependency policy (cargo-deny).
+# The sibling repository open-sharc-toolchain is checked out next to this one (see docs/ci.md).
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # heavy jobs (miri, coverage, kani) run weekly and on manual dispatch only, to save Actions
+  # minutes; pushes run lint, unit tests and policy
+  schedule:
+    - cron: '17 2 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: always
+  RUST_VERSION: '1.94.0'          # bump together with the toolchain's
+  NIGHTLY: nightly-2026-11-26     # Miri only (docs/static-analysis.md)
+  KANI_VERSION: '0.68.0'          # kani-verifier
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: open-sharc-sim
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          repository: labeth/open-sharc-toolchain
+          path: open-sharc-toolchain
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: open-sharc-sim -> target
+      - name: fmt
+        working-directory: open-sharc-sim
+        run: scripts/lint.sh fmt   # this workspace's own packages only, not sibling path dependencies
+      - name: clippy
+        working-directory: open-sharc-sim
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: clippy (sharc without default features, no JIT)
+        working-directory: open-sharc-sim
+        run: cargo clippy -p sharc --no-default-features --all-targets -- -D warnings
+      - name: clippy (all features)
+        working-directory: open-sharc-sim
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: test
+        working-directory: open-sharc-sim
+        run: cargo test --workspace
+  lint:
+    # The scripts/lint.sh steps not run above: the lint ratchet (lint-ratchet.toml), unused
+    # dependencies, spelling, shell, Python and workflow checks (docs/static-analysis.md).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: open-sharc-sim
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          repository: labeth/open-sharc-toolchain
+          path: open-sharc-toolchain
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: open-sharc-sim -> target
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-machete@0.9.1,typos@1.40.0
+      - name: actionlint (a Go tool; the module checksum database verifies the pinned version)
+        run: |
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: ruff
+        run: pipx install ruff==0.17.6
+      - name: ratchet, machete, typos, shellcheck, ruff, actionlint
+        working-directory: open-sharc-sim
+        env:
+          LINT_STRICT: '1'
+        run: scripts/lint.sh ratchet machete typos shell python actions c
+
+  miri:
+    # weekly and manual only (saves Actions minutes)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    # Undefined-behaviour check of the unsafe code Miri can run (scripts/miri.sh); ~40 min.
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: open-sharc-sim
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          repository: labeth/open-sharc-toolchain
+          path: open-sharc-toolchain
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.NIGHTLY }}
+          components: miri, rust-src
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: open-sharc-sim -> target
+          key: miri
+      - name: miri
+        working-directory: open-sharc-sim
+        env:
+          MIRI_TOOLCHAIN: ${{ env.NIGHTLY }}
+        run: scripts/miri.sh
+
+  coverage:
+    # weekly and manual only (saves Actions minutes)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    # Line coverage per crate (cargo-llvm-cov): a report in the job summary, not a gate.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: open-sharc-sim
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          repository: labeth/open-sharc-toolchain
+          path: open-sharc-toolchain
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: open-sharc-sim -> target
+          key: coverage
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov@0.9.2
+      - name: coverage
+        working-directory: open-sharc-sim
+        run: |
+          (cd . && cargo llvm-cov --workspace --summary-only) | tee -a "$GITHUB_WORKSPACE/coverage.txt"
+          { echo '```'; cat "$GITHUB_WORKSPACE/coverage.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v5
+        with:
+          name: coverage
+          path: coverage.txt
+
+  kani:
+    # weekly and manual only (heavy: CBMC per harness)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    # Kani proofs (scripts/kani.sh): runs every harness; any failed harness fails the job.
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: open-sharc-sim
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          repository: labeth/open-sharc-toolchain
+          path: open-sharc-toolchain
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - name: Install Kani
+        run: |
+          cargo install --locked "kani-verifier@$KANI_VERSION"
+          cargo kani setup
+      - name: kani
+        working-directory: open-sharc-sim
+        run: scripts/kani.sh
+
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: open-sharc-sim
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          repository: labeth/open-sharc-toolchain
+          path: open-sharc-toolchain
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - name: advisories, licences, bans and sources (deny.toml)
+        working-directory: open-sharc-sim
+        run: cargo deny check
+      - name: licences of every other workspace (any directory with a tracked Cargo.lock, e.g. fuzz/)
+        working-directory: open-sharc-sim
+        run: |
+          for l in $(git ls-files '*/Cargo.lock'); do
+            d=$(dirname "$l"); echo "== $d"
+            cargo deny --manifest-path "$d/Cargo.toml" --config "$PWD/deny.toml" check licenses
+          done

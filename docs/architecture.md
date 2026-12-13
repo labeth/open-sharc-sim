@@ -1,0 +1,16 @@
+# Architecture
+
+- `sim-core`: the time base (picoseconds, `Ps`), clocks, the event scheduler (`sched`) and the
+  signal and port types chips use to talk to each other (`signal`, `usb`, `serial_flash`, `sd`).
+  It has no dependencies, so any chip model or board can use it.
+- `sharc`: one SHARC core with its internal memory. The core reaches everything outside itself
+  through the `SharcBus` trait (IOP space, external memory, DMA, interrupt lines); a board or a
+  stand-alone harness implements it. Three execution tiers (reference interpreter, predecoded
+  blocks, loop JIT) give the same architectural state and cycle count.
+- `adsp2146x`: the on-chip peripherals of the ADSP-2146x, behind `CoreLink` (implemented by
+  whatever connects them to a core). A board joins `sharc` and `adsp2146x` and wires their pins.
+- `sharc-tools`: command-line front ends over the core (disassembler, debugger, lockstep diff).
+
+The instruction set as data (`sharc-isa`) and the ELF object format (`sharc-obj`) come from
+`open-sharc-toolchain` by path dependency; its assembler, linker and compiler build the test
+programs (dev-dependencies). The toolchain in turn uses this simulator to run what it builds.

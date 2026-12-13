@@ -1,0 +1,17 @@
+[package]
+name = "adsp2146x"
+description = "ADSP-2146x SHARC on-chip peripherals (IOP space) for the simulator"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"], optional = true }
+sim-core = { path = "../sim-core" }
+
+[features]
+# Serialisable state (serde derives) for snapshots to file.
+snapshot = ["dep:serde", "sim-core/snapshot"]
+
+[lints]
+workspace = true

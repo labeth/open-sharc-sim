@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# sharc-ld memory description for far_code.c: crates/sharc-ld/mem/adsp21569.mem plus code views
+# of L2 (ISA 0x5C0000, DS-2156x table 3) and L3 (ISA 0x400000, table 6) and L3 data (normal
+# word 0x10180000, table 6: the DMC ISA view 0x400000-0x4FFFFF covers bytes 0x80000000-0x805FFFFF,
+# normal words 0x10000000-0x1017FFFF, so data below 0x10180000 would overwrite the code).
+memory BLOCK0 internal base 0x90000 normal 0x90000 .. 0x9BFFF   # 48-bit 0x90000-0x97FFF
+memory BLOCK1 internal base 0xB0000 normal 0xB0000 .. 0xBAFFF   # top 0xBB000-0xBBFFF: DM cache
+memory BLOCK2 internal base 0xC0000 normal 0xC0000 .. 0xC6FFF   # top 0xC7000-0xC7FFF: PM cache
+memory BLOCK3 internal base 0xE0000 normal 0xE0000 .. 0xE6FFF   # top 0xE7000-0xE7FFF: I-cache
+memory L2 external normal 0x08000000 .. 0x0803F7FF
+region IVT    BLOCK0 pm48 0x90000 .. 0x9007F
+region CODE   BLOCK0 pm48 0x90080 .. 0x97FFF
+region DATA   BLOCK1 nw32 0xB0000 .. 0xBAFFF
+region PMDATA BLOCK2 nw32 0xC0000 .. 0xC6FFF
+region DATA3  BLOCK3 nw32 0xE0000 .. 0xE2FFF
+region STACK  BLOCK3 nw32 0xE3000 .. 0xE6FFF
+region EXT    L2     nw32 0x08000000 .. 0x0803F7FF
+place .ivt IVT
+place .text .text.* CODE
+place .vtext .vtext.* CODE
+place .data .data.* .rodata .rodata.* .bss .bss.* DATA
+place .pmdata .pmdata.* PMDATA
+place .data3 .data3.* .bss3 .bss3.* DATA3
+place .ext .ext.* .extbss .extbss.* .ext2 .ext2.* EXT
+memory L2CODE external normal 0x8A0000 .. 0x8E0001   # sharc-ld units of ISA 0x5C0000-0x5EAAAA (3 per word)
+memory L3CODE external normal 0x600000 .. 0x77FFFF   # sharc-ld units of ISA 0x400000-0x4FFFFF
+memory L3 external normal 0x10180000 .. 0x1018FFFF   # bytes 0x80600000-: clear of the ISA view (bytes 0x80000000-0x805FFFFF)
+region CODEL2 L2CODE pm48 0x5C0000 .. 0x5EAAAA
+region CODEL3 L3CODE pm48 0x400000 .. 0x4FFFFF
+region DATAL3 L3 nw32 0x10180000 .. 0x1018FFFF
+place .l2text CODEL2
+place .l3text CODEL3
+place .l3data DATAL3
+orphan code CODE
+orphan data DATA
+symbol __stack_start = start STACK
+symbol __stack_end = end STACK
+entry _start

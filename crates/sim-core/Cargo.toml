@@ -1,0 +1,16 @@
+[package]
+name = "sim-core"
+description = "Time base, clocks, scheduler and inter-chip signal types for the simulator"
+edition.workspace = true
+license = "MIT"
+version.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"], optional = true }
+
+[features]
+# Serialisable state (serde derives) for snapshots to file.
+snapshot = ["dep:serde"]
+
+[lints]
+workspace = true
