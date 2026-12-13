@@ -18,8 +18,10 @@ if [ -z "${CI:-}" ] && command -v systemd-run >/dev/null; then
         wrap="flock $KANI_LOCK $wrap"
     fi
 fi
-# crate directory, then the cargo kani options of its run (no JIT: Cranelift is outside the proofs)
-for spec in "crates/sharc --no-default-features"; do
+# crate directory, then the cargo kani options of its run (no JIT: Cranelift is outside the proofs);
+# one list entry per crate
+set -- "crates/sharc --no-default-features"
+for spec in "$@"; do
     dir=${spec%% *}
     opts=""
     [ "$dir" = "$spec" ] || opts=${spec#* }
