@@ -108,6 +108,38 @@ pub mod sysctl {
     pub const IRQ0EN: u32 = 1 << 16;
 }
 
+/// CMMR_SYSCTL of the SHARC+ core (PRM table 30-8 pp. 30-10..30-12). SRST, IIVT and
+/// IMDWBLK0-3 (bits 9-12) are where the ADSP-2146x has them (`sysctl`).
+pub mod sysctl_plus {
+    use super::sysctl;
+    /// The vector table in L3 (without IIVT, table 4-47).
+    pub const EIVT: u32 = 1 << 3;
+    /// IMDWBLK0-IMDWBLK3.
+    pub const IMDW: u32 = 0xF * sysctl::IMDW0;
+    /// The bits whose function the model leaves out: position, name, function.
+    pub const UNMODELLED: [(u32, &str, &str); 9] = [
+        (0, "SRST", "software reset"),
+        (13, "IPORT_PFB_EN", "instruction prefetch buffer"),
+        (14, "DPORT_PFB_EN", "data prefetch buffer"),
+        (15, "UNINT_RET_0", "prefetch buffer zero ranges"),
+        (16, "PFB_INVAL", "prefetch buffer invalidation"),
+        (17, "ACC_INT_EN", "accelerator interrupt"),
+        (25, "DIS_CCLKG", "core clock gating"),
+        (26, "L1_SD_EN", "L1 shutdown"),
+        (30, "SMCFIFO", "SMC FIFO disable"),
+    ];
+    /// Every bit the register has; the others are reserved.
+    pub const DEFINED: u32 = {
+        let mut m = sysctl::IIVT | EIVT | IMDW;
+        let mut k = 0;
+        while k < UNMODELLED.len() {
+            m |= 1 << UNMODELLED[k].0;
+            k += 1;
+        }
+        m
+    };
+}
+
 /// Interrupt vector table positions = priority order (PGR table B-2). The vector address is
 /// IVT base + 4 * index (48-bit instruction words).
 pub mod ivt {

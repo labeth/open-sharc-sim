@@ -27,7 +27,7 @@ behaviour cites its page in the code. Ambiguities: `docs/open-questions.md` ("sh
 | latency | one-instruction effect latency of MODE1/2, MMASK, IRPTL, IMASK, IMASKP, LIRPTL, ASTAT, STKY, FLAGS, SYSCTL; PCSTKP | PGR tables A-10, A-11 |
 | interrupts | IRPTL/LIRPTL/IMASK/IMASKP, IRPTEN, NESTM, IVT RAM/ROM (IIVT), status push for IRQ/timer with MMASK, latch clearing in service, level and one-shot requests, IRQ0-2 edge/level (MODE2, SYSCTL IRQxEN), interrupts recognized in delay slots served after them, boot idle | PGR 4-26..4-43, app. B, HWR 24-25 |
 | timer | TCOUNT/TPERIOD, TMZHI+TMZLI | PGR ch. 5 |
-| core IOP | SYSCTL, BRKCTL, breakpoint/emulation register storage | PGR table A-19 |
+| core IOP | SYSCTL, BRKCTL, breakpoint/emulation register storage; SHARC+: CMMR_SYSCTL (IMDWBLK0-3, IIVT, EIVT; the other bits are kept and reported, open question #sp-sysctl) | PGR table A-19, PRM table 30-8 |
 
 ## Cycle model and accuracy per instruction class
 

@@ -2,11 +2,12 @@
 //! SHARC+ system hooks of [`Sharc`] (a child module of `exec`): the system MMRs of SEC0 and
 //! DMC0 (byte addresses, HWR tables A-85 and A-56), the SECI request of the SEC to the core
 //! (PRM 4-75 "Core Interface to SEC"), and the ILAD interrupt (PRM table 6-12). Called only on
-//! a SHARC+ core.
+//! a SHARC+ core. Also the core MMR CMMR_SYSCTL (PRM table 30-8).
 
 use super::*;
 use crate::plus::dmc::DMC0_REGS;
 use crate::plus::sec::SEC0_REGS;
+use crate::regs::sysctl_plus;
 
 /// Bytes of each modelled register block.
 const BLOCK: u32 = 0x1000;
@@ -89,6 +90,66 @@ impl Sharc {
             self.side.report(format!(
                 "system MMR write at {a:#x}: not modelled (ignored)"
             ));
+        }
+    }
+
+    // TRLC-LINKS: REQ-SIM-008, REQ-SIM-103
+    /// A move to or from CMMR_SYSCTL (PRM table 30-8), whose address and post-modify are `at`:
+    /// 32 bits of the explicit register. A read returns the last value written.
+    pub(super) fn sysctl_move(
+        &mut self,
+        pm: &PlusMove,
+        at: (u32, Option<(usize, u32)>),
+        out: &mut MoveOut,
+    ) {
+        if pm.ex {
+            if pm.mv.write {
+                let v = self.store32(pm.mv.reg);
+                self.write_sysctl(v);
+            } else if let MoveReg::Reg(u) = pm.mv.reg {
+                let v = u64::from(self.core.sysctl);
+                out.regw.push_load(self.load_value(u, Width::W32, v));
+            }
+        }
+        if let Some((i, m)) = at.1.filter(|_| pm.ex || (pm.simd && pm.ey)) {
+            out.dag_upd.push((i, self.core.dag_update(i, m, false)));
+        }
+    }
+
+    // TRLC-LINKS: REQ-SIM-008, REQ-SIM-103
+    /// CMMR_SYSCTL takes `v`. The data width bits act from the second instruction after the
+    /// write ("NOP; effect latency", PRM 6-21), which table 4-42 row "SREG or SYSCTL update to
+    /// N+2 instruction" delays: charged to the write, as for MODE1. Reserved bits read 0.
+    fn write_sysctl(&mut self, v: u32) {
+        self.side.mem_writes += 1;
+        self.core
+            .set_sysctl(v & sysctl_plus::DEFINED, &mut self.side);
+        self.cost.mode += self.machine().extra(Extra::ModeWrite);
+        self.report_sysctl(v);
+    }
+
+    // TRLC-LINKS: REQ-SIM-008, REQ-SIM-009
+    /// Report what a CMMR_SYSCTL value asks for that the model leaves out.
+    fn report_sysctl(&mut self, v: u32) {
+        for (bit, name, what) in sysctl_plus::UNMODELLED {
+            if v >> bit & 1 != 0 {
+                self.side.report(format!(
+                    "CMMR_SYSCTL.{name} set: {what} not modelled (PRM table 30-8)"
+                ));
+            }
+        }
+        let reserved = v & !sysctl_plus::DEFINED;
+        if reserved != 0 {
+            self.side.report(format!(
+                "CMMR_SYSCTL reserved bits {reserved:#x} set (PRM table 30-8): ignored, read 0"
+            ));
+        }
+        if v & (SC::IIVT | sysctl_plus::EIVT) == 0 {
+            self.side.report(
+                "CMMR_SYSCTL written with IIVT and EIVT clear: vector table in the L2 boot ROM \
+                 (PRM table 4-47) not modelled, the L1 table is used"
+                    .into(),
+            );
         }
     }
 

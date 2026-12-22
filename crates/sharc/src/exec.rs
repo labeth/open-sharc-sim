@@ -3779,7 +3779,7 @@ impl Sharc {
         let w = self.core.width_for(reg, addr, mv.lw);
         let sp = mem::space(addr);
         self.check_unaligned_lw(mv, addr, sp);
-        let implicit_ok = pm.simd && implicit_access(w, sp);
+        let implicit_ok = pm.simd && implicit_access(w, sp) && !self.plus_explicit_only(addr);
         MoveAccess {
             pm,
             addr,

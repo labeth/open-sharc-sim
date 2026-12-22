@@ -356,7 +356,8 @@ Sources: SHARC+ Core Programming Reference rev 1.5 ("PRM"), ADSP-2156x data shee
    loop-stack changes before branches and CALL/RTS targets; table 4-35 row 3 (conditional store
    to load) and the DMA block conflict beyond the 2146x model; SREG/SYSCTL effect latency
    (table 4-42 rows 6-7 are charged as instruction costs from the shared model, 5 per
-   MODE1/MODE2 write and 0 for PEYEN alone, not as a distance-dependent stall); the "+1 with sign extension"
+   MODE1/MODE2/CMMR_SYSCTL write and 0 for PEYEN alone, not as a distance-dependent stall);
+   the 0-4 stalls of a core MMR access (table 4-43); the "+1 with sign extension"
    notes of tables 4-38/4-40; ASTAT writes as condition source (+1); the
    restricted-sequence interrupt RINSEQI.
 3. **Overlapping stalls**: the tables give each hazard alone. Model: an instruction waits for
@@ -374,8 +375,8 @@ Sources: SHARC+ Core Programming Reference rev 1.5 ("PRM"), ADSP-2156x data shee
    item 5); 40-bit (PX or IMDW) normal-word accesses (table 6-3, read as: the 48-bit location of
    the byte address's normal word; the table's `3/2 x ... << 2 + wordoffset` formula only works
    with the word offset counted in shorts); bit-reversed accesses of I0/I8 (table 6-2: space
-   test on the reversed index, modifier and length scaled down). Not modelled (reported): 40-bit
-   `(bw)`/`(sw)` accesses in byte space (table 6-3 rows 3-6 add "+ 2" bytes, unclear), 40-bit
+   test on the reversed index, modifier and length scaled down). Not modelled (reported): `(bw)`/`(sw)`
+   accesses in byte space to a block with IMDW (table 6-3 rows 3-6 add "+ 2" bytes, unclear), 40-bit
    accesses off a normal-word boundary, DMC0 bytes 0xA0000000-0xBFFFFFFF (no word alias), the
    mapped I/O windows (table 5). Model choice for table 6-2's `MODIFY (nw)` bit-reverse row,
    which scales the modifier down but the length up (`Ln << 2`): not used (MODIFY scaling of a
@@ -388,8 +389,10 @@ Sources: SHARC+ Core Programming Reference rev 1.5 ("PRM"), ADSP-2156x data shee
    illegal-opcode interrupt are reported, not raised.
 6. **#sp-ivt Vector table location**: PRM table 30-8 p. 30-12 prints the L1 IVT address as
    "0x900000"; model: ISA 0x90000, the start of L1 block 0 (as the toolchain's
-   mem/adsp21569.mem). Without SYSCTL.IIVT the table is in the L2 boot ROM (table 4-47), not
-   modelled: the same address is used. Interrupts the 2146x has and the 2156x does not (IRQ
+   mem/adsp21569.mem). With EIVT alone it is in L3, ISA 0x400000 (table 30-8 p. 30-11); with
+   both bits, which table 4-47 leaves out, L1 ("regardless of the booting mode", 4-73). Without
+   either the table is in the L2 boot ROM (table 4-47), not modelled: the L1 address is used,
+   and a program that writes such a value is reported. Interrupts the 2146x has and the 2156x does not (IRQ
    pins, peripheral P0I-P18I, SPERRI) are not latched on a SHARC+ core. The SEC behind SECI is
    modelled (#sp-sec).
 7. **Exclusive accesses** on the ADSP-2156x: PRM 9-4 documents semaphores for the SC57x/SC58x/
@@ -401,8 +404,7 @@ Sources: SHARC+ Core Programming Reference rev 1.5 ("PRM"), ADSP-2156x data shee
    hardware return prediction is always right, 2/0), the masking rules of PRM 4-13 other than
    3b (branches in the last three loop instructions) and JUMP (CI). SHBTB_CFG resets to 0 (table
    31-1), and its DIS bit "disables BTB operation" (table 31-2), while PRM 4-12 says the BTB is
-   "disabled by clearing the SHBTB_CFG.DIS bit"; model: enabled at reset, the core MMRs are not
-   modelled. Table 4-4 row 5 ("Conditional Taken Taken HIT 6/4") is read as a wrong predicted
+   "disabled by clearing the SHBTB_CFG.DIS bit"; model: enabled at reset, DIS disables it. Table 4-4 row 5 ("Conditional Taken Taken HIT 6/4") is read as a wrong predicted
    target (PRM 4-11: found at M1, F1-D2 flushed).
 9. **#sp-l2-latency L2 access time**: not published. Searched: ADSP-2156x Hardware Reference
    L2 chapter ("Read/Write Latency and Throughput" p. 8-5: only +2 SYSCLK for a sub-word ECC
@@ -410,7 +412,7 @@ Sources: SHARC+ Core Programming Reference rev 1.5 ("PRM"), ADSP-2156x data shee
    DS-2156x timing tables. Model: `plus::ext::MemTiming`, every estimate in that one struct and
    marked ESTIMATE (REQ-SIM-107): uncached read 20 core cycles (data and instruction), posted
    write 4, line fill or write-back 40, system MMR read 20 / write 4. Core MMRs other than
-   SHBTB_CFG, SHL1C_CFG and SHDBG_SECI_ID read 0 (reported).
+   CMMR_SYSCTL (#sp-sysctl), SHBTB_CFG, SHL1C_CFG and SHDBG_SECI_ID read 0 (reported).
 10. **#sp-caches L1 caches**: modelled (PRM chapter 8): I-cache and DM/PM caches, 2-way,
     64-byte lines, LRU, sizes from SHL1C_CFG, way locking, write-back data caches, cross-check
     hits (2 cycles), full invalidation and write-back invalidation by SHL1C_CFG (invalidation
@@ -420,7 +422,8 @@ Sources: SHARC+ Core Programming Reference rev 1.5 ("PRM"), ADSP-2156x data shee
     at a line end may fill the next line early). Not modelled: range registers (range locking,
     non-cacheable and write-through ranges, range invalidation and the FLUSH instruction, which
     sharc-isa does not decode), the type-1 rule for both buses missing on one line (p. 8-8), the
-    eight-cycle misaligned data hit (p. 8-8), the prefetch buffer (PFB, CMMR_SYSCTL; 8-13), the
+    eight-cycle misaligned data hit (p. 8-8), the prefetch buffer (PFB, 8-13; its CMMR_SYSCTL bits
+    are kept and reported), the
     cache fast ISR option (FISREN), the PFM counters other than the I-cache hit/miss counts kept
     in `ICache`, the twelve-instruction rule after an SHL1C_CFG write (8-9), the D-caches being
     allowed only together with the I-cache (enabling them alone is accepted), the L1 space the
@@ -474,3 +477,20 @@ Sources: SHARC+ Core Programming Reference rev 1.5 ("PRM"), ADSP-2156x data shee
     S) is not delayed; to the other PE (R to S, S to R, the `Rd <-> Sc` swap) or out of the
     register file it is. The result tracking is shared by both PEs (PEx numbering), so in SISD
     a transfer from Sn after a compute wrote Rn is delayed too (conservative).
+15. **#sp-sysctl CMMR_SYSCTL** (0x30024, reset 0; PRM table 30-8 pp. 30-10..30-12): modelled are
+    IMDWBLK0-3 (bits 9-12: 40-bit data-register accesses to L1 block 0-3), IIVT and EIVT
+    (#sp-ivt). SRST, the prefetch buffer bits (13-16), ACC_INT_EN, DIS_CCLKG, L1_SD_EN and
+    SMCFIFO read back and are reported when set. Model choices where the PRM is silent or
+    unclear: (a) reserved bits read 0 and setting one is reported. (b) Effect latency: the PRM
+    states one cycle for SRST only and shows one NOP after an IMDW change (6-21); model: every
+    IMDW bit acts from the second instruction after the write, and that instruction's five
+    stalls (table 4-42, "SREG or SYSCTL update to N+2 instruction") are charged to the write.
+    Whether they also hit an instruction that does not access memory is not stated. (c) "SIMD
+    accesses to a bank with the IMDW bit set results in the explicit access occurring
+    irrespective of the size of the access only" (6-22, 7-8 item 6): applied to normal-word and
+    byte space, for every register; short-word space keeps its implicit access, as the text only
+    names extended-precision accesses "in normal word space". A broadcast load still loads both
+    registers. (d) Byte pointers in a 40-bit block: 7-7 item 1 scales modifiers by 6 ("6 bytes
+    per word"), table 6-3 by 4 (`mod << 2`); model: 4, table 6-3. (e) The names "IMDWBLK0 and
+    IMDWBLK3" on 7-4, 7-7 and 7-10 are read as the range 0 to 3 of table 30-8. (f) Registers
+    outside the data register file move 32 bits in a 40-bit block, as #px-imdw.

@@ -5,7 +5,9 @@
 use crate::float::MASK40;
 use crate::mem::{self, CoreSide, ExtAccess, ExtTiming, MemWrite, SharcBus, Space, Width};
 use crate::pe::Pe;
-use crate::regs::{astat as A, ivt, mode1 as M1, mode2 as M2, stky as S, sysctl as SC};
+use crate::regs::{
+    astat as A, ivt, mode1 as M1, mode2 as M2, stky as S, sysctl as SC, sysctl_plus,
+};
 use sharc_isa::Ureg;
 
 /// Pseudo register code used to track SYSCTL's one-cycle effect latency (PGR A-45).
@@ -711,14 +713,25 @@ impl Core {
 
     // TRLC-LINKS: REQ-SIM-002
     /// IVT base: internal RAM 0x8C000 when SYSCTL.IIVT, else ROM 0x80000 (PGR 7-27, DS table 3).
-    /// SHARC+: the start of L1 block 0, ISA 0x90000, with IIVT (PRM table 4-47, table 30-8
-    /// p. 30-12 printed "0x900000"; open question #sp-ivt); the L2 boot ROM table without it is
-    /// not modelled (the same address is used).
+    /// SHARC+: see `plus_ivt_base`.
     pub fn ivt_base(&self) -> u32 {
         match (self.plus_ivt, self.sysctl & SC::IIVT != 0) {
-            (true, _) => 0x9_0000,
+            (true, iivt) => self.plus_ivt_base(iivt),
             (false, true) => 0x8_C000,
             (false, false) => 0x8_0000,
+        }
+    }
+
+    // TRLC-LINKS: REQ-SIM-002, REQ-SIM-008
+    /// SHARC+ IVT base (PRM table 4-47): with IIVT, whatever EIVT is, the start of L1 block 0,
+    /// ISA 0x90000 (table 30-8 p. 30-12 printed "0x900000"; open question #sp-ivt); with EIVT
+    /// alone L3, ISA 0x400000 (table 30-8 p. 30-11). With neither it is in the L2 boot ROM,
+    /// which is not modelled: the L1 address is used.
+    fn plus_ivt_base(&self, iivt: bool) -> u32 {
+        if !iivt && self.sysctl & sysctl_plus::EIVT != 0 {
+            0x40_0000
+        } else {
+            0x9_0000
         }
     }
 
@@ -1259,7 +1272,9 @@ impl Core {
     }
 
     // TRLC-LINKS: REQ-SIM-002
-    /// SYSCTL.IMDWx for the block of a normal-word address (PGR A-45).
+    /// SYSCTL.IMDWx for the block of a normal-word address (PGR A-45, PRM table 30-8). Both
+    /// maps place block `b` in the 0x20000 normal words from 0x80000 + 0x20000*b: the
+    /// ADSP-2156x L1 blocks start at 0x90000, 0xB0000, 0xC0000 and 0xE0000 (DS-2156x table 2).
     pub fn imdw(&self, addr: u32) -> bool {
         let b = ((addr - 0x8_0000) >> 17) & 3;
         self.eff(SYSCTL_LAT, self.sysctl) & (SC::IMDW0 << b) != 0
@@ -1390,13 +1405,18 @@ impl Core {
         }
     }
     // TRLC-LINKS: REQ-SIM-002
+    /// SYSCTL takes `v`, with one instruction of effect latency on the data width bits (PGR
+    /// A-45, PRM 6-21).
+    pub(crate) fn set_sysctl(&mut self, v: u32, side: &mut CoreSide) {
+        let old = std::mem::replace(&mut self.sysctl, v);
+        side.sysctl = v;
+        self.note_latent(SYSCTL_LAT, old);
+    }
+    // TRLC-LINKS: REQ-SIM-002
     pub fn core_iop_write(&mut self, addr: u32, v: u32, side: &mut CoreSide) {
         match addr {
             0x3_0024 => {
-                let old = self.sysctl;
-                self.sysctl = v;
-                side.sysctl = v;
-                self.note_latent(SYSCTL_LAT, old);
+                self.set_sysctl(v, side);
                 if v & SC::SRST != 0 {
                     side.report("SYSCTL.SRST software reset requested".into());
                 }

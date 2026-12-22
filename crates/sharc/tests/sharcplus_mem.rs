@@ -41,17 +41,6 @@ fn word(d: &Debugger, name: &str) -> u32 {
     d.sim.read_dm32(a).expect("internal data")
 }
 
-/// Reports other than the core MMRs the run-time library touches that the model leaves out.
-fn unexpected_reports(d: &Debugger) -> Vec<String> {
-    let known = ["core MMR 0x30024"];
-    let unimpl = &d.sim.side.unimpl;
-    unimpl
-        .iter()
-        .filter(|m| !known.iter().any(|k| m.contains(k)))
-        .cloned()
-        .collect()
-}
-
 /// far_code.c's `l2_poly`.
 fn l2_poly(x: i32) -> u32 {
     (0..16).map(|i| (x * i) ^ i).sum::<i32>() as u32
@@ -70,7 +59,7 @@ fn code_in_l2_and_l3_through_the_icache() {
         word(&d, "l3_sum"),
     ];
     assert_eq!(got, [l2_poly(3), l2_poly(5), 840]);
-    assert!(unexpected_reports(&d).is_empty(), "{:?}", d.sim.side.unimpl);
+    assert!(d.sim.side.unimpl.is_empty(), "{:?}", d.sim.side.unimpl);
     let ic = d
         .sim
         .plus_state()
@@ -93,5 +82,5 @@ fn interrupt_driven_program_on_the_sec() {
     let d = run(&build("sec_irq.c", None), 2_000_000);
     assert_eq!(word(&d, "sec_count"), 2);
     assert_eq!(word(&d, "__sharc_exit_code"), 3029);
-    assert!(unexpected_reports(&d).is_empty(), "{:?}", d.sim.side.unimpl);
+    assert!(d.sim.side.unimpl.is_empty(), "{:?}", d.sim.side.unimpl);
 }

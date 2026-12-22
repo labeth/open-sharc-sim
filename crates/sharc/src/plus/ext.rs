@@ -12,8 +12,12 @@
 //! CMMRs (register lists of PRM chapters 31-35, reset values 0): SHBTB_CFG at 0x31400 (table
 //! 31-2: bit 0 DIS disables the BTB, bit 7 INVAL invalidates it), SHL1C_CFG at 0x3E000 (table
 //! 33-2: cache enables, sizes, locks, invalidate and write-back) and SHDBG_SECI_ID at 0x300EB
-//! (table 32-34: the SID of the current SEC interrupt; a write acknowledges it). Other CMMRs
-//! read 0 and ignore writes (reported).
+//! (table 32-34: the SID of the current SEC interrupt; a write acknowledges it). CMMR_SYSCTL at
+//! 0x30024 (table 30-8) is `Core::sysctl`, written in `plus_sys`. Other CMMRs read 0 and ignore
+//! writes (reported).
+
+/// CMMR_SYSCTL (PRM table 35-1; bits in `regs::sysctl` and `regs::sysctl_plus`).
+pub const SYSCTL: u32 = 0x3_0024;
 
 /// SHBTB_CFG (PRM table 31-2).
 pub const SHBTB_CFG: u32 = 0x3_1400;
