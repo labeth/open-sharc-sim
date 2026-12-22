@@ -7,7 +7,9 @@
 //!
 //! Transport: DAP base protocol (`Content-Length` framed JSON) on any byte stream (stdio or
 //! TCP). One DAP thread (id 1) per core. Memory references are SHARC addresses in the natural
-//! width of their region (normal word 4 bytes, short word 2, long word 8, little-endian).
+//! view of their region, little-endian (`Debugger::natural_view`: normal word 4 bytes, short
+//! word 2, long word 8; native 40-bit data its 48-bit locations, 6 bytes with the value in the
+//! upper 5; ADSP-2156x byte addresses 1).
 //!
 //! The server drives a [`DapTarget`]: [`Standalone`] runs one core with its bus; the board
 //! implements the trait for each core of the whole system (its `resume` advances all chips).
@@ -17,7 +19,7 @@
 
 use crate::debug::{Debugger, Halt, StepKind};
 use crate::json::Json;
-use crate::mem::{SharcBus, Width};
+use crate::mem::SharcBus;
 use sharc_isa::Ureg;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::sync::mpsc;
@@ -51,6 +53,11 @@ impl<B: SharcBus> DapTarget for Standalone<B> {
     }
     fn step(&mut self, kind: StepKind) -> Halt {
         self.dbg.step(&mut self.bus, kind, 10_000_000)
+    }
+    /// On the processor the program was linked for (`Debugger::load_program`).
+    fn launch(&mut self, program: &str) -> Result<(), String> {
+        let b = std::fs::read(program).map_err(|e| format!("{program}: {e}"))?;
+        self.dbg.load_program(&b)
     }
 }
 
@@ -488,14 +495,13 @@ impl<W: Write> DapServer<W> {
         }
     }
 
-    /// `evaluate`: a register name, a symbol (its address), `*addr` / `*symbol` (one word in the
-    /// natural width), or a number.
+    /// `evaluate`: a register name, a symbol (its address), `*addr` / `*symbol` (one unit of the
+    /// natural view, with its readings), or a number.
     fn evaluate(&self, d: &mut Debugger, e: &str) -> Option<String> {
         if let Some(rest) = e.strip_prefix('*') {
             let a = parse_addr(rest).or_else(|| d.lookup(rest.trim()))?;
-            let w = Debugger::natural_width(a);
-            let v = d.read_mem(a, w, 1)[0]?;
-            return Some(format!("{v:#x} ({})", v as u32 as i32));
+            let v = d.natural_view(a);
+            return d.peek(a, v).map(|x| v.show(x));
         }
         if e.eq_ignore_ascii_case("pc") {
             return Some(format!("{:#x}", d.sim.core.pc));
@@ -507,7 +513,7 @@ impl<W: Write> DapServer<W> {
                     "{:#x} (fix {}, flt {})",
                     v,
                     (v >> 8) as u32 as i32,
-                    crate::float::to_f32(v)
+                    crate::memview::float_text(v)
                 ));
             }
             return Some(format!("{:#x}", d.sim.reg(u)));
@@ -680,60 +686,30 @@ fn set_variable(d: &mut Debugger, a: &Json) -> Reply {
     Reply::status(ok, Json::obj(vec![("value", a.get("value").clone())]))
 }
 
-/// `readMemory` in the natural width of the address.
+/// `readMemory` in the natural view of the address.
 fn read_memory(d: &mut Debugger, a: &Json) -> Json {
     let mref = a.get("memoryReference").str().unwrap_or("0").to_string();
     let base = parse_addr(&mref).or_else(|| d.lookup(&mref)).unwrap_or(0);
     let off = a.get("offset").num().unwrap_or(0.0) as i64;
     let count = a.get("count").num().unwrap_or(0.0) as usize;
-    let w = Debugger::natural_width(base);
-    let wb = width_bytes(w);
-    let first = (base as i64 + off / wb as i64) as u32;
-    let words = count.div_ceil(wb) as u32;
-    let vals = d.read_mem(first, w, words);
-    let (mut bytes, unreadable) = word_bytes(&vals, wb, count);
-    bytes.truncate(count);
+    let b = d.read_bytes(base, off, count);
     Json::obj(vec![
-        ("address", format!("{first:#x}").into()),
-        ("data", base64(&bytes).into()),
-        ("unreadableBytes", Json::Num(unreadable as f64)),
+        ("address", format!("{:#x}", b.addr).into()),
+        ("data", base64(&b.data).into()),
+        ("unreadableBytes", Json::Num(b.missing as f64)),
     ])
 }
 
-/// The little-endian bytes of `wb`-byte words up to the first unreadable one, and the bytes
-/// of `count` not read.
-fn word_bytes(vals: &[Option<u64>], wb: usize, count: usize) -> (Vec<u8>, usize) {
-    let mut bytes = vec![];
-    for v in vals {
-        let Some(x) = v else {
-            let unreadable = count.saturating_sub(bytes.len());
-            return (bytes, unreadable);
-        };
-        bytes.extend((0..wb).map(|i| (x >> (8 * i)) as u8));
-    }
-    (bytes, 0)
-}
-
-/// `writeMemory` in the natural width of the address.
+/// `writeMemory` in the natural view of the address.
 fn write_memory(d: &mut Debugger, a: &Json) -> Reply {
     let base = a
         .get("memoryReference")
         .str()
         .and_then(parse_addr)
         .unwrap_or(0);
-    let w = Debugger::natural_width(base);
-    let wb = width_bytes(w);
-    let first = (base as i64 + a.get("offset").num().unwrap_or(0.0) as i64 / wb as i64) as u32;
+    let off = a.get("offset").num().unwrap_or(0.0) as i64;
     let data = unbase64(a.get("data").str().unwrap_or(""));
-    let vals: Vec<u64> = data
-        .chunks(wb)
-        .map(|c| {
-            c.iter()
-                .enumerate()
-                .fold(0u64, |v, (i, &b)| v | (b as u64) << (8 * i))
-        })
-        .collect();
-    let ok = d.write_mem(first, w, &vals);
+    let ok = d.write_bytes(base, off, &data);
     let body = Json::obj(vec![("bytesWritten", Json::Num(data.len() as f64))]);
     Reply::status(ok, body)
 }
@@ -766,15 +742,6 @@ fn disassemble(d: &mut Debugger, a: &Json) -> Json {
         })
         .collect();
     Json::obj(vec![("instructions", Json::Arr(v))])
-}
-
-fn width_bytes(w: Width) -> usize {
-    match w {
-        Width::W16 => 2,
-        Width::W32 => 4,
-        Width::W48 => 6,
-        Width::W64 => 8,
-    }
 }
 
 #[cfg(test)]

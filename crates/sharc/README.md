@@ -182,9 +182,14 @@ Each distinct violation is recorded in `Sharc::violations`, reported once (`Core
   width, IIVT set, entry point), with `DebugInfo` (symbols, DWARF lines).
 - `debug::Debugger`: breakpoints by file:line, function, address; step instruction/line/over/
   out; call stack of the sharc-cc ABI; registers (PEx, PEy, MR, DAG, sequencer, status);
-  memory by view and width; disassembly with symbols.
+  memory by view and width; disassembly with symbols. `load_program` runs an executable on the
+  processor its ELF `e_flags` name (or `setup.cpu`); `load_elf` uses the core as it is.
+- `memview`: memory by address view on both processors: native 40-bit data (sections of that
+  width, blocks with IMDW), ADSP-2156x byte addresses, L2/L3 instruction views, SEC0 and DMC0
+  registers.
 - `dap`: Debug Adapter Protocol server (VS Code etc.), one session per core (`DapTarget`).
-- `gdb`: GDB remote protocol stub (custom target description, see module docs).
+- `gdb`: GDB remote protocol stub (custom target description, see module docs); its memory
+  packets know the ADSP-2146x views only (no byte addresses, no 40-bit data).
 - `profile::Profiler`: cycles per function, source line, hardware loop, stall breakdown,
   folded stacks (flame graphs), DSP load per audio block. Calls: CALL, CJUMP, and a delayed
   JUMP whose delay slots store PC (the ABI's indirect call).
@@ -197,7 +202,7 @@ Each distinct violation is recorded in `Sharc::violations`, reported once (`Core
   drift). A pass with an interrupt or idle time, or longer than the kept events (4096
   instructions), is not skipped while tracing. Test: `tests/poll_skip.rs`
   `traced_poll_loop_skips_with_the_same_profile` (identical profile to `SHARC_NO_SKIP`).
-- `tools/sharc-dbg`: CLI debugger, `--dap-stdio`, `--dap-port N`, `--profile --folded FILE`.
+- `sharc-dbg` (crates/sharc-tools): CLI debugger for both processors (`-mcpu=`), `--dap-stdio`, `--dap-port N`, `--profile --folded FILE`.
 
 ## API
 

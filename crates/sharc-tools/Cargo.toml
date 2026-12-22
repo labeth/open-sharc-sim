@@ -1,6 +1,6 @@
 [package]
 name = "sharc-tools"
-description = "Command-line tools for the SHARC simulator: sharc-dis (disassembler), sharc-dbg (debugger), sharc-runlog-diff (lockstep log comparison)"
+description = "Command-line tools for the SHARC simulator: sharc-dis (disassembler), sharc-dbg (debugger, profiler), sharc-runlog-diff (lockstep log comparison)"
 edition.workspace = true
 license.workspace = true
 version.workspace = true
@@ -22,6 +22,8 @@ name = "sharc-runlog-diff"
 path = "src/bin/sharc-runlog-diff.rs"
 
 [dev-dependencies]
+# compiles the C test program of tests/dbg.rs (tracked ELFs are not allowed)
+sharc-cc = { path = "../../../open-sharc-toolchain/crates/sharc-cc", default-features = false }
 sharc-as = { path = "../../../open-sharc-toolchain/crates/sharc-as" }
 
 [lints]

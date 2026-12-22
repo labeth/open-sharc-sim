@@ -30,8 +30,8 @@ loops, branch costs), but they are a model, not a measurement of silicon.
 
 ## What you can do with it
 
-- **Run and debug a program** with `sharc-dbg`: breakpoints, stepping, registers, memory,
-  disassembly, backtraces.
+- **Run and debug a program** with `sharc-dbg`, on both chips: breakpoints, stepping,
+  registers, memory, disassembly, backtraces.
 - **Debug from an editor**: `sharc-dbg --dap-stdio` speaks the Debug Adapter Protocol (VS Code
   and others), and the core has a GDB remote stub.
 - **Measure**: `sharc-dbg --profile` prints cycles, where stalls come from, and the cost of each
@@ -69,11 +69,12 @@ $ target/release/sharc-dbg gain.elf
 (sharc) c
 (sharc) finish
 (sharc) p result
-(sharc) result @ 0xb2035 = Some(41900000)
+(sharc) result @ 0xb2035 = 0x41900000 (fix 1099956224, flt 18)
 (sharc) q
 ```
 
-`0x41900000` is 18.0 as a 32-bit float. Type `help` for the full list of commands.
+The ELF file has no variable types, so a value comes with both readings: as an integer and as a
+float. Type `help` for the full list of commands.
 
 Or measure it:
 
@@ -85,6 +86,41 @@ functions (cycles, instructions, stalls):
   ...
 ```
 
+### Which chip
+
+The ELF file says which processor it was linked for, and `sharc-dbg` runs it on that one, in every
+mode (command line, `--profile`, `--dap-stdio`, `--dap-port`). `-mcpu=adsp-2146x` or
+`-mcpu=adsp-2156x`, the toolchain's option, overrides it. `sharc-dis` reads raw code, so it needs
+the option for SHARC+ code (the default is the ADSP-2146x).
+
+| | ADSP-2146x | ADSP-2156x |
+|---|---|---|
+| core clock (`--cclk HZ` changes it) | 450 MHz | 1 GHz |
+| breakpoints, stepping, call stack, registers, profile, DAP | yes | yes |
+| disassembly | ISA and VISA | ISA and VISA with the SHARC+ instructions |
+| memory | internal | L1, L2 and DDR3, by word and by byte address; the SEC0 and DMC0 registers |
+| native 40-bit data (`-fdouble=40`, `<sharc40.h>`) | yes | yes |
+| peripherals | none: `sharc-dbg` runs the core alone | none |
+| speed | fast path and JIT | reference interpreter only, so slower |
+
+`sharc-dbg` has no external DDR2 for the ADSP-2146x: a program with data or code there does not
+load. The 64-bit floating-point values of the ADSP-2156x are shown as their two 32-bit registers
+or words.
+
+### 40-bit data
+
+`x` and `p` show native 40-bit data (`DOUBLE_DM`, `DOUBLE_PM`) as 40-bit values without being
+asked, and a DAP client reads it as 6 bytes a value, the value in the upper 5. An ordinary
+`double` of a `-fdouble=40` program takes two words; `p` adds its value when the variable's
+size and contents fit one, and `x NAME N f40` shows N of them:
+
+```text
+(sharc) p x
+(sharc) x @ 0xe0000 = 0x3f80000000 (fix 1065353216, flt 1), first of 3 words
+(sharc) p tenth
+(sharc) tenth @ 0xb0130 = 0xcd000000 (fix -855638016, flt -134217730), first of 2 words, as double 0.1
+```
+
 ## Repository map
 
 | crate | what |
@@ -92,7 +128,7 @@ functions (cycles, instructions, stalls):
 | `crates/sharc` | the SHARC core: computation units, register files, address generators, sequencer, interrupts, internal memory, SHARC+ (`plus`), a reference interpreter, a fast path (predecoded blocks and a Cranelift loop JIT), the GDB and DAP debug servers and the profiler |
 | `crates/adsp2146x` | the ADSP-2146x on-chip peripherals: DMA, SPI, serial ports, signal routing unit, PCG, ASRC, S/PDIF, UART, TWI, link ports, timers, external port (DDR2/AMI), FIR/IIR accelerators |
 | `crates/sim-core` | time base, clocks, event scheduler and the signal types chips exchange (MIT) |
-| `crates/sharc-tools` | `sharc-dbg` (run and debug), `sharc-dis` (disassembler), `sharc-runlog-diff` (compare the fast path against the reference interpreter, instruction by instruction) |
+| `crates/sharc-tools` | `sharc-dbg` (run and debug), `sharc-dis` (disassembler), `sharc-runlog-diff` (compare the fast path against the reference interpreter, instruction by instruction; ADSP-2146x only, the SHARC+ core has no fast path) |
 | `crates/repo-policy` | tests that check this repository against its own rules |
 
 More detail: `docs/architecture.md`, the crate READMEs, and `docs/open-questions.md` for what is

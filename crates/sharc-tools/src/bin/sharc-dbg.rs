@@ -6,22 +6,37 @@
 //! sharc-dbg --dap-stdio [PROGRAM.elf]   DAP server on stdin/stdout (VS Code "debugServer")
 //! sharc-dbg --dap-port N [PROGRAM.elf]  DAP server on TCP port N (one session)
 //! sharc-dbg --profile [--cycles N] [--block-ivt IDX] [--folded FILE] PROGRAM.elf
-//! options: --cclk HZ (default 450000000), --exact (undefined behaviour stops the run: undefined
-//! opcodes and the PGR's loop rules, see `sharc::exec::LoopRule`; otherwise they are warnings)
+//! options: -mcpu=adsp-2146x|adsp-2156x (default: the processor the ELF file was linked for),
+//! --cclk HZ (default 450000000 on the ADSP-2146x, 1000000000 on the ADSP-2156x), --exact
+//! (undefined behaviour stops the run: undefined opcodes and the PGR's loop rules, see
+//! `sharc::exec::LoopRule`; otherwise they are warnings)
 //! ```
+//!
+//! `--block-ivt IDX`: the interrupt that starts an audio block, by its position in the
+//! processor's vector table (vector offset / 4; the ADSP-2156x's SECI is 15).
 //!
 //! CLI commands: `b LOC` (file:line, function, 0xaddr), `del`, `c [cycles]`, `s` (line),
 //! `n` (over), `si` (instruction), `finish`, `bt`, `regs [group]`, `p EXPR`, `set REG VALUE`,
-//! `x ADDR [N] [w16|w32|w48|w64]`, `disas [ADDR] [N]`, `prof` (profile since start), `q`.
+//! `x ADDR [N] [VIEW]`, `disas [ADDR] [N]`, `prof` (profile since start), `q`.
+//!
+//! `x` shows N units from ADDR (a number or a symbol) as VIEW: `w8` (ADSP-2156x byte addresses),
+//! `w16`, `w32`, `w40` (native 40-bit data), `w48`, `w64`, `f40` (a 40-bit `double` in two
+//! words); without VIEW what the address names (`Debugger::natural_view`). `p` prints a register
+//! or the first unit of a variable: the ELF file has no variable types, so the value comes with
+//! its fixed- and floating-point readings.
 use sharc::dap::{DapServer, Standalone};
-use sharc::debug::{Debugger, Halt, StepKind};
+use sharc::debug::{Debugger, Halt, Setup, StepKind};
+use sharc::memview::View;
 use sharc::profile::Profiler;
-use sharc::{NullBus, Sharc, Width};
+use sharc::regs::ivt;
+use sharc::NullBus;
+use sharc_isa::target::Cpu;
+use sharc_tools::mcpu;
 use std::io::{self, BufRead, Write};
 use std::sync::{Arc, Mutex};
 
 fn usage() -> ! {
-    eprintln!("usage: sharc-dbg [--dap-stdio | --dap-port N | --profile] [--cycles N] [--block-ivt IDX] [--folded FILE] [--cclk HZ] [--exact] [PROGRAM.elf]");
+    eprintln!("usage: sharc-dbg [-mcpu=adsp-2146x|adsp-2156x] [--dap-stdio | --dap-port N | --profile] [--cycles N] [--block-ivt IDX] [--folded FILE] [--cclk HZ] [--exact] [PROGRAM.elf]");
     std::process::exit(2)
 }
 
@@ -39,7 +54,7 @@ struct Opts {
     cycles: u64,
     block: Option<u8>,
     folded: Option<String>,
-    cclk: u64,
+    setup: Setup,
     prog: Option<String>,
     exact: bool,
 }
@@ -54,7 +69,7 @@ impl Opts {
             cycles: 100_000_000,
             block: None,
             folded: None,
-            cclk: 450_000_000,
+            setup: Setup::default(),
             prog: None,
             exact: false,
         };
@@ -90,20 +105,43 @@ impl Opts {
             "--cycles" => self.cycles = num(&v()).unwrap_or_else(|| usage()),
             "--block-ivt" => self.block = Some(num(&v()).unwrap_or_else(|| usage()) as u8),
             "--folded" => self.folded = Some(v()),
-            "--cclk" => self.cclk = num(&v()).unwrap_or_else(|| usage()),
-            _ => usage(),
+            "--cclk" => self.setup.cclk = Some(num(&v()).unwrap_or_else(|| usage())),
+            _ => self.cpu(a),
+        }
+    }
+
+    /// Take `-mcpu=` (usage for an unknown option).
+    fn cpu(&mut self, a: &str) {
+        match mcpu(a) {
+            Some(Ok(c)) => self.setup.cpu = Some(c),
+            Some(Err(e)) => {
+                eprintln!("sharc-dbg: {e}");
+                std::process::exit(2)
+            }
+            None => usage(),
         }
     }
 }
 
-/// A debugger for the program of the options, loaded.
+/// A debugger for the program of the options, loaded: on the processor of `-mcpu=`, else the
+/// one the program was linked for.
 fn debugger(o: &Opts) -> Debugger {
-    let mut core = Sharc::new(o.cclk);
+    let mut core = o.setup.core(o.setup.cpu.unwrap_or_default());
     core.strict = o.exact;
     let mut dbg = Debugger::new(core);
+    dbg.setup = o.setup;
     if let Some(p) = &o.prog {
-        let b = std::fs::read(p).unwrap_or_else(|e| panic!("{p}: {e}"));
-        if let Err(e) = dbg.load_elf(&b) {
+        let b = std::fs::read(p).unwrap_or_else(|e| {
+            eprintln!("{p}: {e}");
+            std::process::exit(1)
+        });
+        let built = sharc::elf::parse(&b)
+            .ok()
+            .and_then(|x| sharc::elf::cpu_of(&x));
+        if let (Some(cpu), Some(b)) = (o.setup.cpu, built.filter(|&b| Some(b) != o.setup.cpu)) {
+            eprintln!("warning: {p} was linked for {b}, running it on {cpu} (-mcpu=)");
+        }
+        if let Err(e) = dbg.load_program(&b) {
             eprintln!("{p}: {e}");
             std::process::exit(1);
         }
@@ -128,10 +166,21 @@ fn dap_tcp(dbg: Debugger, port: u16) {
     srv.serve(&mut t, s).unwrap();
 }
 
+/// The simulator's index of the interrupt at position `n` of the processor's vector table.
+fn ivt_index(cpu: Cpu, n: u8) -> u8 {
+    match cpu {
+        Cpu::Adsp2146x => n,
+        Cpu::Adsp2156x => *ivt::PLUS_TABLE
+            .get(usize::from(n))
+            .unwrap_or_else(|| usage()),
+    }
+}
+
 /// Run the program under the profiler and print (and write the folded stacks of) the profile.
 fn profile(mut dbg: Debugger, o: Opts) {
     let info = dbg.info.clone();
-    let p = Profiler::attach(&mut dbg.sim, info.clone(), o.block);
+    let block = o.block.map(|n| ivt_index(dbg.sim.cpu(), n));
+    let p = Profiler::attach(&mut dbg.sim, info.clone(), block);
     let x = dbg.sim.run(&mut NullBus, o.cycles, None);
     eprintln!(
         "stopped: {:?} after {} cycles at {:#x}",
@@ -225,7 +274,7 @@ fn cli(d: Debugger) {
         }
         match CMDS.iter().find(|c| c.0 == cmd) {
             Some(c) => (c.1)(&mut s, &w),
-            None => println!("commands: b LOC, del, c [N], s, n, si, finish, bt, regs [group], p EXPR, set R V, x ADDR [N] [wNN], disas [ADDR] [N], prof, q"),
+            None => println!("commands: b LOC, del, c [N], s, n, si, finish, bt, regs [group], p EXPR, set R V, x ADDR [N] [w8|w16|w32|w40|w48|w64|f40], disas [ADDR] [N], prof, q"),
         }
     }
 }
@@ -308,17 +357,18 @@ fn cmd_regs(s: &mut Session, w: &[&str]) {
     }
 }
 
-/// `p EXPR`: a register or a symbol's value.
+/// `p EXPR`: a register, or a variable's value with its readings.
 fn cmd_print(s: &mut Session, w: &[&str]) {
     let Some(e) = w.get(1) else { return };
     let d = &mut s.d;
-    if let Some(u) = sharc::Ureg::parse(e) {
-        println!("{:#x}", d.sim.reg(u));
-    } else if let Some(a) = d.lookup(e) {
-        let v = d.read_mem(a, Debugger::natural_width(a), 1)[0];
-        println!("{e} @ {a:#x} = {v:x?}");
-    } else {
-        println!("?");
+    match sharc::Ureg::parse(e) {
+        // (a data register's 40 bits, as `regs` shows them)
+        Some(u) if u.is_dreg() || u.is_cdreg() => {
+            let v = d.sim.core.pe[usize::from(u.is_cdreg())].r[usize::from(u.index())];
+            println!("{}", View::Ext40.show(v));
+        }
+        Some(u) => println!("{:#x}", d.sim.reg(u)),
+        None => println!("{}", d.print_symbol(e).unwrap_or("?".into())),
     }
 }
 
@@ -334,30 +384,19 @@ fn addr_arg(d: &Debugger, a: Option<&&str>) -> Option<u32> {
     a.and_then(|s| num(s).map(|v| v as u32).or_else(|| d.lookup(s)))
 }
 
-/// The access width named by `w` (`w16`, `w32`, `w48`, `w64`), else the natural one at `a`.
-fn width_arg(w: Option<&str>, a: u32) -> Width {
-    match w {
-        Some("w16") => Width::W16,
-        Some("w48") => Width::W48,
-        Some("w64") => Width::W64,
-        Some("w32") => Width::W32,
-        _ => Debugger::natural_width(a),
-    }
-}
-
-/// `x ADDR [N] [wNN]`: examine memory.
+/// `x ADDR [N] [VIEW]`: examine memory, as the view named or the natural one at ADDR.
 fn cmd_examine(s: &mut Session, w: &[&str]) {
     let Some(a) = addr_arg(&s.d, w.get(1)) else {
         return;
     };
-    let n = w.get(2).and_then(|s| num(s)).unwrap_or(8) as u32;
-    let wd = width_arg(w.get(3).copied(), a);
-    for (k, v) in s.d.read_mem(a, wd, n).iter().enumerate() {
-        println!(
-            "{:#08x}: {}",
-            a + k as u32,
-            v.map_or("--".into(), |x| format!("{x:#x}"))
-        );
+    let n = w.iter().skip(2).find_map(|s| num(s)).unwrap_or(8) as u32;
+    let named = w.iter().skip(2).find_map(|v| View::parse(v));
+    let v = named.unwrap_or_else(|| s.d.natural_view(a));
+    let step = s.d.stride(a, v);
+    for k in 0..n {
+        let at = a.wrapping_add(k.wrapping_mul(step));
+        let x = s.d.peek(at, v);
+        println!("{at:#08x}: {}", x.map_or("--".into(), |x| v.show(x)));
     }
 }
 

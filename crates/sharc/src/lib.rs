@@ -1,6 +1,7 @@
 // ENGMODEL-OWNER-UNIT: FU-SHARC
 //! ADSP-2146x (ADSP-21469) SHARC core simulator: computation units, internal memory,
-//! sequencer, DAGs, interrupts, core timer, debug.
+//! sequencer, DAGs, interrupts, core timer, debug; and the SHARC+ core of the ADSP-2156x
+//! (`plus`, selected with `Sharc::set_cpu`).
 //!
 //! Written from the SHARC Processor Programming Reference rev 2.4 (PGR), the ADSP-214xx
 //! Hardware Reference rev 1.1 (HWR) and the ADSP-21469 data sheet (DS). Every behaviour cites
@@ -18,6 +19,7 @@ pub mod gdb;
 pub(crate) mod jit;
 pub mod json;
 pub mod mem;
+pub mod memview;
 pub mod mul;
 pub mod pe;
 pub mod plus;

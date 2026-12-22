@@ -1,6 +1,19 @@
 // ENGMODEL-OWNER-UNIT: FU-TOOLS
-//! Command-line tools of the simulator. `sharc-dis` disassembles SHARC code (ISA and VISA) from
-//! raw images in the formats the ADI tools and boot streams use.
+//! Command-line tools of the simulator. `sharc-dis` disassembles SHARC and SHARC+ code (ISA and
+//! VISA) from raw images in the formats the ADI tools and boot streams use.
+
+use sharc_isa::target::Cpu;
+
+// TRLC-LINKS: REQ-SIM-090
+/// The processor of a `-mcpu=NAME` option (the toolchain's names: the family or a part number of
+/// it); `None` for another option, an error for an unknown processor.
+pub fn mcpu(arg: &str) -> Option<Result<Cpu, String>> {
+    let name = arg.strip_prefix("-mcpu=")?;
+    Some(Cpu::parse(name).ok_or_else(|| {
+        let known = Cpu::ALL.map(Cpu::name).join(", ");
+        format!("unknown processor '{name}' (-mcpu= takes {known})")
+    }))
+}
 
 // ENGMODEL-LINKS: FLOW-SHARC-TOOLS
 // TRLC-LINKS: REQ-SIM-090
@@ -38,6 +51,16 @@ pub fn unpack_be48(bytes: &[u8]) -> Vec<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // TRLC-LINKS: REQ-SIM-090
+    #[test]
+    fn mcpu_names() {
+        assert_eq!(mcpu("-mcpu=adsp-2156x"), Some(Ok(Cpu::Adsp2156x)));
+        assert_eq!(mcpu("-mcpu=ADSP-21469"), Some(Ok(Cpu::Adsp2146x)));
+        assert!(mcpu("-mcpu=z80").is_some_and(|r| r.is_err()));
+        assert_eq!(mcpu("-m"), None);
+    }
+
     // TRLC-LINKS: REQ-SIM-090
     #[test]
     fn le32p_order() {

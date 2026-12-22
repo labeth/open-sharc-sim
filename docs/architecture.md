@@ -9,7 +9,8 @@
   blocks, loop JIT) give the same architectural state and cycle count.
 - `adsp2146x`: the on-chip peripherals of the ADSP-2146x, behind `CoreLink` (implemented by
   whatever connects them to a core). A board joins `sharc` and `adsp2146x` and wires their pins.
-- `sharc-tools`: command-line front ends over the core (disassembler, debugger, lockstep diff).
+- `sharc-tools`: command-line front ends over the core (disassembler and debugger
+  for both processors, lockstep diff of the ADSP-2146x tiers).
 
 The instruction set as data (`sharc-isa`) and the ELF object format (`sharc-obj`) come from
 `open-sharc-toolchain` by path dependency; its assembler, linker and compiler build the test

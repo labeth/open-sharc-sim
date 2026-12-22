@@ -1,8 +1,9 @@
 // ENGMODEL-OWNER-UNIT: FU-TOOLS
-//! sharc-dis: disassembler for ADSP-2146x SHARC code.
+//! sharc-dis: disassembler for ADSP-2146x (SHARC) and ADSP-2156x (SHARC+) code.
 //!
 //! ```text
-//! sharc-dis [-f hex|be48|le32p|le16] [-v] [-a ADDR] [-s SKIP] [-n COUNT] [-r] [FILE]
+//! sharc-dis [-mcpu=CPU] [-f hex|be48|le32p|le16] [-v] [-a ADDR] [-s SKIP] [-n COUNT] [-r] [FILE]
+//!   -mcpu=CPU adsp-2146x (default) or adsp-2156x: the instruction set
 //!   -f hex    text: 48-bit hex words (ISA) or 16-bit hex parcels (with -v); "addr:" tokens ignored
 //!   -f be48   binary, 6 bytes per instruction, MSB first
 //!   -f le32p  binary 32-bit LE words in the 3x32 -> 2x48 packing (HWR 24-17)
@@ -13,20 +14,24 @@
 //!   -n COUNT  stop after COUNT instructions
 //!   -r        print raw opcodes
 //! ```
-use sharc_isa::{decode, Space};
-use sharc_tools::{unpack_be48, unpack_le16, unpack_le32p};
+//!
+//! The input is raw code; `sharc-objdump -d` of the toolchain disassembles ELF files.
+use sharc_isa::target::{decode, Cpu};
+use sharc_isa::Space;
+use sharc_tools::{mcpu, unpack_be48, unpack_le16, unpack_le32p};
 use std::io::Read;
 
 // TRLC-LINKS: REQ-SIM-090
 fn usage() -> ! {
     eprintln!(
-        "usage: sharc-dis [-f hex|be48|le32p|le16] [-v] [-a addr] [-s skip] [-n count] [-r] [file]"
+        "usage: sharc-dis [-mcpu=adsp-2146x|adsp-2156x] [-f hex|be48|le32p|le16] [-v] [-a addr] [-s skip] [-n count] [-r] [file]"
     );
     std::process::exit(2)
 }
 
 /// Command-line options.
 struct Opts {
+    cpu: Cpu,
     fmt: String,
     visa: bool,
     raw: bool,
@@ -42,6 +47,7 @@ impl Opts {
     /// Parse the command line (usage and exit on an error).
     fn parse() -> Opts {
         let mut o = Opts {
+            cpu: Cpu::default(),
             fmt: "hex".to_string(),
             visa: false,
             raw: false,
@@ -75,7 +81,14 @@ impl Opts {
             }
             "-s" => self.skip = val().parse().unwrap_or_else(|_| usage()),
             "-n" => self.count = val().parse().unwrap_or_else(|_| usage()),
-            _ => usage(),
+            _ => match mcpu(opt) {
+                Some(Ok(c)) => self.cpu = c,
+                Some(Err(e)) => {
+                    eprintln!("sharc-dis: {e}");
+                    std::process::exit(2)
+                }
+                None => usage(),
+            },
         }
     }
 }
@@ -134,12 +147,12 @@ fn visa_parcels(words: &[u64], parcels: Vec<u16>) -> Vec<u16> {
 
 // TRLC-LINKS: REQ-SIM-090
 /// One VISA listing line for the parcels `w` (left-aligned 48 bits) and the parcels used.
-fn visa_line(w: u64, pc: u32, raw: bool) -> (String, usize) {
-    let (text, size) = match decode(w, Space::Visa) {
+fn visa_line(w: u64, pc: u32, o: &Opts) -> (String, usize) {
+    let (text, size) = match decode(w, Space::Visa, o.cpu) {
         Ok(i) => (i.to_string(), i.size() as usize),
         Err(_) => (format!(".PARCEL {:#06X}", w >> 32), 1),
     };
-    if !raw {
+    if !o.raw {
         return (format!("{pc:06X}  {text};"), size);
     }
     let r = match size {
@@ -159,7 +172,7 @@ fn print_visa(parcels: &[u16], o: &Opts) {
         let w = (0..3).fold(0u64, |a, j| {
             a << 16 | *parcels.get(k + j).unwrap_or(&0) as u64
         });
-        let (line, size) = visa_line(w, o.addr.wrapping_add(k as u32), o.raw);
+        let (line, size) = visa_line(w, o.addr.wrapping_add(k as u32), o);
         println!("{line}");
         k += size;
         n += 1;
@@ -167,20 +180,21 @@ fn print_visa(parcels: &[u16], o: &Opts) {
 }
 
 // TRLC-LINKS: REQ-SIM-090
-/// The ISA text of word `w` at `pc`, with the target of a relative branch or DO loop.
-fn isa_text(w: u64, pc: u32) -> String {
-    let Ok(i) = decode(w, Space::Isa) else {
+/// The ISA text of word `w` of `cpu` at `pc`, with the target of a relative branch or DO loop.
+fn isa_text(w: u64, pc: u32, cpu: Cpu) -> String {
+    let Ok(i) = decode(w, Space::Isa, cpu) else {
         return format!(".WORD {w:#014X};");
     };
-    let relative = matches!(i.kind, sharc_isa::Kind::Do { .. })
+    let kind = i.insn.kind;
+    let relative = matches!(kind, sharc_isa::Kind::Do { .. })
         || matches!(
-            i.kind,
+            kind,
             sharc_isa::Kind::Branch {
                 target: sharc_isa::Target::Rel(_),
                 ..
             }
         );
-    match i.branch_target(pc) {
+    match i.insn.branch_target(pc) {
         Some(t) if relative => format!("{i};  /* -> {t:#X} */"),
         _ => format!("{i};"),
     }
@@ -191,7 +205,7 @@ fn isa_text(w: u64, pc: u32) -> String {
 fn print_isa(words: &[u64], o: &Opts) {
     for (k, &w) in words.iter().take(o.count).enumerate() {
         let pc = o.addr.wrapping_add(k as u32);
-        let text = isa_text(w, pc);
+        let text = isa_text(w, pc, o.cpu);
         if o.raw {
             println!("{pc:06X}  {w:012X}  {text}");
         } else {

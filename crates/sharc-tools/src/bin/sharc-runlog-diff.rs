@@ -9,6 +9,8 @@
 //! sharc-runlog-diff /tmp/ref.0 /tmp/fast.0
 //! ```
 //!
+//! For the ADSP-2146x: a SHARC+ core runs on the reference interpreter only (`Sharc::set_cpu`).
+//!
 //! Records are matched by instruction count: every record of the fast log needs a record of
 //! the reference log with the same instruction count, cycle count, PC and state hash. The fast
 //! tiers record less often (per block, not per instruction), so the reference log is the

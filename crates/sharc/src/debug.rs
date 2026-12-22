@@ -2,16 +2,18 @@
 //! Debugger back end shared by the DAP server, the CLI debugger and the GDB stub: breakpoints by
 //! address, source line or function, instruction/line/over/out stepping, the call stack of the
 //! open toolchain's ABI, registers in groups (PEx, PEy, MR, DAG, sequencer, status), memory by
-//! address view and width, and disassembly.
+//! address view and width (`memview`), and disassembly, for the ADSP-2146x and the ADSP-2156x:
+//! [`Debugger::load_program`] sets up the core the executable was linked for.
 //!
 //! Call stack (sharc-cc ABI, `open-sharc-toolchain/docs/abi.md`): I6 is the frame pointer,
 //! DM(I6) holds the caller's I6 and DM(I6 - 1) the return address - 1. Frames are walked while
 //! the saved values point into memory and code.
 
-use crate::elf::DebugInfo;
+use crate::elf::{self, DebugInfo};
 use crate::exec::{Sharc, Stop};
 use crate::mem::{self, SharcBus, Space, Width};
 use crate::mul::sx80;
+use sharc_isa::target::{self, Cpu};
 use sharc_isa::{Kind, Ureg};
 
 /// How to step.
@@ -71,7 +73,7 @@ fn d40_view(n: &str, v: u64) -> RegView {
             "{:#012x}  fix {}  flt {}",
             v,
             (v >> 8) as u32 as i32,
-            crate::float::to_f32(v)
+            crate::memview::float_text(v)
         ),
     }
 }
@@ -110,6 +112,37 @@ pub struct RegView {
     pub text: String,
 }
 
+/// How [`Debugger::load_program`] sets up the core.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Setup {
+    /// The processor, whatever the executable says; `None`: the one it was linked for.
+    pub cpu: Option<Cpu>,
+    /// The core clock in Hz; `None`: [`default_cclk`].
+    pub cclk: Option<u64>,
+}
+
+// TRLC-LINKS: REQ-SIM-043
+/// The core clock of the fastest grade of each processor: 450 MHz (ADSP-21469), 1 GHz
+/// (ADSP-21569).
+pub fn default_cclk(cpu: Cpu) -> u64 {
+    match cpu {
+        Cpu::Adsp2146x => 450_000_000,
+        Cpu::Adsp2156x => 1_000_000_000,
+    }
+}
+
+impl Setup {
+    // TRLC-LINKS: REQ-SIM-043
+    /// A core of processor `cpu`.
+    pub fn core(self, cpu: Cpu) -> Sharc {
+        let mut s = Sharc::new(self.cclk.unwrap_or(default_cclk(cpu)));
+        if cpu != s.cpu() {
+            s.set_cpu(cpu);
+        }
+        s
+    }
+}
+
 /// A debugging session on one core.
 // TRLC-LINKS: REQ-SIM-040
 pub struct Debugger {
@@ -121,6 +154,11 @@ pub struct Debugger {
     pub fn_bps: Vec<(String, Option<u32>)>,
     /// Address breakpoints set by address.
     pub addr_bps: Vec<u32>,
+    /// The core `load_program` sets up.
+    pub setup: Setup,
+    /// The widest format of `double` and `long double` the program was built with (32, 40 or 64
+    /// bits), when the executable says.
+    pub double_bits: Option<u32>,
 }
 
 impl Debugger {
@@ -132,13 +170,37 @@ impl Debugger {
             line_bps: vec![],
             fn_bps: vec![],
             addr_bps: vec![],
+            setup: Setup::default(),
+            double_bits: None,
         }
     }
 
     // TRLC-LINKS: REQ-SIM-043
-    /// Load an executable (sections, entry point, debug info).
+    /// Load an executable (sections, entry point, debug info) into the core as it is.
     pub fn load_elf(&mut self, bytes: &[u8]) -> Result<(), String> {
-        self.info = Some(crate::elf::load_elf(&mut self.sim, bytes)?);
+        self.load_object(&elf::parse(bytes)?)
+    }
+
+    // TRLC-LINKS: REQ-SIM-043
+    /// Load an executable, on a new core when this one is not the processor asked for
+    /// (`setup`) or, without one, the processor the executable was linked for (if it says).
+    pub fn load_program(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let o = elf::parse(bytes)?;
+        let now = self.sim.cpu();
+        let cpu = self.setup.cpu.or(elf::cpu_of(&o)).unwrap_or(now);
+        if cpu != now {
+            let strict = self.sim.strict;
+            self.sim = self.setup.core(cpu);
+            self.sim.strict = strict;
+        }
+        self.load_object(&o)
+    }
+
+    // TRLC-LINKS: REQ-SIM-043
+    fn load_object(&mut self, o: &sharc_obj::Object) -> Result<(), String> {
+        self.info = Some(elf::load_parsed(&mut self.sim, o)?);
+        let (double, long_double) = sharc_obj::float_abi_of(o.flags);
+        self.double_bits = Some(double.max(long_double)).filter(|&b| b != 0);
         self.sync_breakpoints();
         Ok(())
     }
@@ -192,11 +254,29 @@ impl Debugger {
     }
 
     // TRLC-LINKS: REQ-SIM-043
-    /// Symbol address (also accepts the C name without the leading underscore).
+    /// Symbol address (also accepts the C name without the leading underscore, and of a
+    /// `static` object, whose symbol sharc-cc numbers: `_name.12`, when there is one of the
+    /// name).
     pub fn lookup(&self, name: &str) -> Option<u32> {
         let i = self.info.as_ref()?;
         i.lookup_symbol(name)
             .or_else(|| i.lookup_symbol(&format!("_{name}")))
+            .or_else(|| self.lookup_static(name))
+    }
+
+    // TRLC-LINKS: REQ-SIM-043
+    fn lookup_static(&self, name: &str) -> Option<u32> {
+        let numbered = |s: &str| {
+            let n = s.strip_prefix('_')?.strip_prefix(name)?.strip_prefix('.')?;
+            (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).then_some(())
+        };
+        let mut found = self
+            .info
+            .as_ref()?
+            .symbols()
+            .filter(|s| numbered(s.0).is_some());
+        let first = found.next()?.1;
+        found.next().is_none().then_some(first)
     }
 
     // TRLC-LINKS: REQ-SIM-043
@@ -328,9 +408,12 @@ impl Debugger {
                 line,
                 fp,
             });
-            let ret = self.sim.side.mem.read(fp.wrapping_sub(1), Width::W32);
-            let up = self.sim.side.mem.read(fp, Width::W32);
-            let (Ok(ret), Ok(up)) = (ret, up) else { break };
+            // (the stack may be outside the internal memory)
+            let ret = self.sim.side.dma_read(fp.wrapping_sub(1), Width::W32);
+            let up = self.sim.side.dma_read(fp, Width::W32);
+            let (Some(ret), Some(up)) = (ret, up) else {
+                break;
+            };
             let ret = (ret as u32).wrapping_add(1);
             let up = up as u32;
             // stop when the return address is not code with a symbol, or the frames do not
@@ -437,6 +520,8 @@ impl Debugger {
             Ureg::USTAT4,
         ]
         .iter()
+        // (the SHARC+ core has no LIRPTL, PRM 4-73)
+        .filter(|&&u| u != Ureg::LIRPTL || self.sim.cpu() == Cpu::Adsp2146x)
         .map(|&u| w32_view(u.to_string(), self.sim.reg(u)))
         .collect();
         st.push(RegView {
@@ -510,8 +595,9 @@ impl Debugger {
     }
 
     // TRLC-LINKS: REQ-SIM-043
-    /// Disassemble `n` instructions from `addr` (ISA at normal-word, VISA at short-word
-    /// addresses). Returns (address, raw word, text).
+    /// Disassemble `n` instructions of the core's processor from `addr` (ISA at normal-word,
+    /// VISA at short-word addresses, and the instruction views of the external memory). Returns
+    /// (address, raw word, text).
     pub fn disassemble(&mut self, mut addr: u32, n: u32) -> Vec<(u32, u64, String)> {
         let mut out = vec![];
         for _ in 0..n {
@@ -550,9 +636,9 @@ impl Debugger {
         } else {
             sharc_isa::Space::Isa
         };
-        match sharc_isa::decode(w, sp) {
+        match target::decode(w, sp, self.sim.cpu()) {
             Ok(i) => {
-                let t = i.to_string() + &self.target_note(&i, addr);
+                let t = i.to_string() + &self.target_note(&i.insn, addr);
                 (t, if visa { i.size() as u32 } else { 1 })
             }
             Err(_) => (format!(".word {w:#014x}"), 1),

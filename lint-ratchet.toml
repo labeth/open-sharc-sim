@@ -31,7 +31,7 @@ reason = "register and bus models: a silent truncating `as` hides wrong widths"
 crates = ["sharc", "adsp2146x", "sim-core"]
 [workspace.lint.baseline]
 "adsp2146x" = 270
-"sharc" = 167
+"sharc" = 162
 "sim-core" = 7
 
 [[workspace.lint]]
@@ -41,4 +41,4 @@ reason = "register and bus models: a signed value cast to unsigned is usually a 
 crates = ["sharc", "adsp2146x", "sim-core"]
 [workspace.lint.baseline]
 "adsp2146x" = 60
-"sharc" = 60
+"sharc" = 58
