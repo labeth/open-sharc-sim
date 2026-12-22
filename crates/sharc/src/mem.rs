@@ -50,6 +50,9 @@ pub enum Region {
     Ram,
     Rom,
     Reserved,
+    /// External memory of the ADSP-214xx addressed by a long word access, which it does not
+    /// support (HWR 4-170, "External Memory Access Restrictions", item 1).
+    ExternalLongWord,
 }
 
 // TRLC-LINKS: REQ-SIM-002

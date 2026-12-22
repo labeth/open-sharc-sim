@@ -360,3 +360,26 @@ fn call_db_return_address_in_external_visa() {
     // R1 incremented twice in the slots, R2 once after the return
     assert_eq!((fx(&s, 1), fx(&s, 2)), (2, 1));
 }
+
+// TRLC-LINKS: REQ-SIM-002
+#[test]
+fn long_word_access_to_external_memory_halts() {
+    // HWR 4-170: "The LW mnemonic is not applicable to external memory."
+    for x in [DM_READ, DM_WRITE] {
+        let prog = [
+            abs_move(Xfer { lw: true, ..x }, Ureg::r(0), 0x20_0000),
+            nop(),
+        ];
+        let mut s = machine(&prog);
+        match s.step(&mut NullBus) {
+            Err(sharc::Stop::Halt(m)) => assert!(
+                m.contains("ExternalLongWord") && m.contains("0x200000"),
+                "{m}"
+            ),
+            other => panic!("{other:?}"),
+        }
+        // the same access of one word is legal
+        let prog = [abs_move(x, Ureg::r(0), 0x20_0000), nop()];
+        run_to(&mut machine(&prog), CODE + 1, 50);
+    }
+}

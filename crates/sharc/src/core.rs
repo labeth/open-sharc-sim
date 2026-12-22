@@ -1236,6 +1236,19 @@ pub enum MemErr {
     Stall,
 }
 
+// TRLC-LINKS: REQ-SIM-002
+/// "The LW mnemonic is not applicable to external memory" (ADSP-214xx HWR 4-170): a long word
+/// access there faults on the ADSP-2146x. The SHARC+ manuals state no such restriction.
+fn check_ext_width(addr: u32, w: Width, side: &CoreSide) -> Result<(), MemErr> {
+    if w == Width::W64 && !side.mem.plus_layout {
+        return Err(MemErr::Fault(mem::Fault {
+            addr,
+            region: mem::Region::ExternalLongWord,
+        }));
+    }
+    Ok(())
+}
+
 impl Core {
     // TRLC-LINKS: REQ-SIM-002
     /// Choose the access width for a transfer of register `u` at `addr` (PGR 2-11, 6-4, 7-44).
@@ -1295,6 +1308,7 @@ impl Core {
                 self.iop_read(addr, side, bus)
             }
             Space::Ext => {
+                check_ext_width(addr, w, side)?;
                 side.ext_accesses += 1;
                 let at = side.now() + side.ext_ps;
                 let k = ExtAccess::Read;
@@ -1354,6 +1368,7 @@ impl Core {
                 self.iop_write(wr, side, bus)
             }
             Space::Ext => {
+                check_ext_width(addr, w, side)?;
                 side.mem_writes += 1;
                 let at = side.now() + side.ext_ps;
                 let k = ExtAccess::Write;

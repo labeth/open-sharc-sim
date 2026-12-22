@@ -313,7 +313,9 @@ Each item: question, source, choice made.
     (an interrupt recognized during the slots is serviced after them regardless of later mask
     writes). The slot instruction executes from the pipeline as fetched before IDLE (table 4-12).
 16. **#lw-odd** Forced LW at an odd normal-word address: listing 6-1 accesses the aligned pair,
-    fig. 7-9 says "two successive rows". Model: aligned pair, U64MA if MODE2.U64MAE.
+    fig. 7-9 says "two successive rows". Model: aligned pair, U64MA if MODE2.U64MAE. In external
+    memory the ADSP-214xx has no LW access (HWR 4-170); what it does there is not stated.
+    Model: the ADSP-2146x halts. The SHARC+ manuals name no such restriction: LW works there.
 17. **#px-imdw** PX transfers on normal-word addresses are 48-bit regardless of IMDW (PGR 2-11).
     Non-data registers in a 40-bit (IMDW) block: model uses 32-bit accesses.
 18. **#imm-ext** VISA <data7> (15b) and <data16> (16b, 17b) extension not stated (PGR 9-56..9-62).
