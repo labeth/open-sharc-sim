@@ -923,12 +923,14 @@ impl Adsp2146x {
     }
 
     // TRLC-LINKS: REQ-SIM-008
-    /// FIRCTL1/IIRCTL1 written: EN with DMAEN starts the unit, clearing EN stops it.
+    /// FIRCTL1/IIRCTL1 written: EN with DMAEN starts the unit, clearing EN stops it. A stopped run
+    /// writes nothing more (docs/open-questions.md, "FIR/IIR timing").
     fn acc_ctl1_write(&mut self, unit: Unit, (old, v): (u32, u32), link: &mut dyn CoreLink) {
         if v & (EN | DMAEN) == EN | DMAEN && old & EN == 0 {
             self.acc_start(unit, link);
         } else if v & EN == 0 && self.acc.running == unit {
             self.acc.running = Unit::None;
+            self.acc.out.clear();
             if let Some(e) = self.acc.ev.take() {
                 self.sched.cancel(e);
             }

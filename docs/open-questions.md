@@ -127,6 +127,10 @@ question, then the model's choice.
 42. **FIR/IIR timing**: outputs and the TCB write back appear in memory at the end of the
     channel time given by the throughput formulas (7-46, 7-63); the IIR coefficient pass
     takes 36 + 14 x biquads PCLK per channel (not specified).
+    Clearing FIR_EN or IIR_EN during a run: the manual does not say whether the run ends at once,
+    completes a write under way or goes on to its end. It says so only of the IIR's save state,
+    which completes (7-68); that a DMA ends with its enable bit holds without chaining (3-31),
+    and the accelerators are chained. Model: the run ends at once and its results are dropped.
 43. **ASRC transfer function**: the 64-tap, 2^20-phase coefficient ROM and servo loop are not
     published (13-5..13-8). Model: Blackman-windowed sinc interpolation (64 taps, cutoff
     0.45 x min(fsin, fsout)) at the output frame time minus 48 input periods (13-10 group

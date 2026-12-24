@@ -109,6 +109,26 @@ fn fir_acc0_is_one_request_per_completion() {
 }
 
 // TRLC-LINKS: REQ-SIM-008
+#[test]
+fn a_stopped_fir_run_writes_nothing_later() {
+    let mut t = T::noboot();
+    for ch in 0..2u32 {
+        fir_two_channel_setup(&mut t, ch);
+    }
+    t.wn("CPFIR", 0x9E60C);
+    t.wn("FIRCTL1", 1 | (1 << 8)); // EN, DMAEN, one channel
+    t.wn("FIRCTL1", 0);
+    t.wn("CPFIR", 0x9E20C);
+    t.wn("FIRCTL1", 1 | (1 << 8));
+    t.run(10_000_000);
+    assert_ne!(t.c.rd(0x9E301), 0, "the second run has its results");
+    let first = (0..4).map(|k| t.c.rd(0x9E700 + k));
+    assert_eq!(first.collect::<Vec<_>>(), [0; 4], "results of the first");
+    let indices = (t.c.rd(0x9E60B), t.c.rd(0x9E607));
+    assert_eq!(indices, (0x9E500, 0x9E700), "II and OI of the first");
+}
+
+// TRLC-LINKS: REQ-SIM-008
 /// Channel `ch` of two: 8 taps, window 4, its TCB ending at 0x9E20C + 0x400 ch.
 fn fir_two_channel_setup(t: &mut T, ch: u32) {
     let n = 8u32;
