@@ -27,6 +27,7 @@ pub mod profile;
 #[cfg(kani)]
 mod proofs;
 pub mod regs;
+pub mod same_word;
 pub mod shifter;
 
 pub use crate::core::Core;

@@ -17,6 +17,7 @@ use crate::float::Rnd;
 use crate::mem::{self, CoreSide, MemWrite, SharcBus, Space, Width};
 use crate::pe::{self, PeWrites};
 use crate::regs::{astat as A, ivt, mode1 as M1, mode2 as M2, stky as S, sysctl as SC};
+use crate::same_word::{self, Access, SameWord};
 use sharc_isa::machine::Extra;
 use sharc_isa::{Addr, Cond, Insn, Kind, Move, MoveReg, Op, Target, Ureg};
 use sim_core::Ps;
@@ -170,6 +171,9 @@ pub struct Sharc {
     pub fb_stalls: Option<Box<HashMap<u32, u64>>>,
     /// Same-DAG loads executed (`LoopRule::SameDagLoad`, a warning), for harnesses to report.
     pub same_dag_loads: u64,
+    /// The instructions whose DM and PM accesses met in one word, when they are watched
+    /// (`Sharc::watch_same_word`).
+    pub same_word: Option<Box<SameWord>>,
     /// Never fast-forward poll or delay loops (`SHARC_NO_SKIP`; for bisecting).
     pub no_skip: bool,
     /// State log for comparing tiers (`SHARC_RUNLOG`, see `RunLog`).
@@ -239,6 +243,7 @@ impl Clone for Sharc {
             stats_on_drop: false,
             fb_stalls: None,
             same_dag_loads: self.same_dag_loads,
+            same_word: self.same_word.clone(),
             no_skip: self.no_skip,
             runlog: None,
             jit_promote_work: self.jit_promote_work,
@@ -884,6 +889,9 @@ impl Drop for Sharc {
         if self.stats_on_drop {
             self.print_stats();
         }
+        if let Some(w) = &self.same_word {
+            eprintln!("sharc: {}", w.summary());
+        }
     }
 }
 
@@ -967,6 +975,7 @@ impl Sharc {
             stats_on_drop: std::env::var_os("SHARC_STATS").is_some(),
             fb_stalls: std::env::var_os("SHARC_STATS").map(|_| Box::default()),
             same_dag_loads: 0,
+            same_word: std::env::var_os("SHARC_SAME_WORD").map(|_| Box::default()),
             no_skip: std::env::var_os("SHARC_NO_SKIP").is_some(),
             runlog: RunLog::from_env(),
             prof: std::env::var_os("SHARC_JIT_PROF").map(|_| Box::default()),
@@ -2076,15 +2085,19 @@ impl Sharc {
     }
 
     // TRLC-LINKS: REQ-SIM-002
-    /// Enter interrupt `i` (PGR 4-28).
+    /// Enter interrupt `i` (PGR 4-28). On a SHARC+ every interrupt but EMUI and RSTI pushes
+    /// the status stack (PRM 4-9, 4-73), on the ADSP-2146x only the IRQ pins and the core timer (PGR
+    /// 4-14, 4-15).
     fn service(&mut self, i: u8) -> u32 {
+        let every = self.plus.is_some() && i > ivt::RSTI;
         let c = &mut self.core;
         let ret = c.pc;
         c.pc_push(ret | 1 << 25);
-        let sts = matches!(
-            i,
-            ivt::IRQ0I | ivt::IRQ1I | ivt::IRQ2I | ivt::TMZHI | ivt::TMZLI
-        );
+        let sts = every
+            || matches!(
+                i,
+                ivt::IRQ0I | ivt::IRQ1I | ivt::IRQ2I | ivt::TMZHI | ivt::TMZLI
+            );
         if sts {
             c.sts_push();
         }
@@ -2536,23 +2549,69 @@ impl Sharc {
         p: &mut Pending,
         bus: &mut dyn SharcBus,
     ) -> Result<(), MemErr> {
-        // type 1: PM move (DAG2) collected first so DM (DAG1) writes win (PGR 2-6)
-        for k in [1usize, 0] {
-            if let Some(mv) = e.insn.mv[k] {
+        // type 1: the DM access is complete before the PM access to the same block (PGR 7-20)
+        let mut dm = Small::new();
+        for (mv, regw) in e.insn.mv.iter().zip([&mut dm, &mut p.regw]) {
+            if let Some(mv) = mv {
                 let pm = PlusMove {
-                    mv: &mv,
+                    mv,
                     ex: e.c.ex,
                     ey: e.c.ey,
                     simd: e.c.simd,
                 };
                 let mut out = MoveOut {
-                    regw: &mut p.regw,
+                    regw,
                     dag_upd: &mut p.dag_upd,
                 };
                 self.do_move(pm, &mut out, bus)?;
             }
         }
+        // written last, so the register loads of DM (DAG1) win (PGR 2-6)
+        for &w in dm.iter() {
+            p.regw.push(w);
+        }
+        self.judge_same_word(e);
         Ok(())
+    }
+
+    // TRLC-LINKS: REQ-SIM-009
+    /// Watch the instructions whose DM and PM accesses meet in one word (`SHARC_SAME_WORD=1`): each
+    /// place is reported once and kept in `same_word`. Those that could meet take the general path.
+    pub fn watch_same_word(&mut self) {
+        self.same_word = Some(Box::default());
+        self.blocks = vec![None; BCACHE];
+    }
+
+    // TRLC-LINKS: REQ-SIM-009
+    /// Reports the accesses of `e` if they met here for the first time.
+    fn judge_same_word(&mut self, e: &Ex) {
+        let met = self.same_word.as_mut().and_then(|w| w.judge(e.at.pc));
+        if let Some(met) = met {
+            let msg = format!("{met} at {:#x}: {}", e.at.pc, e.insn);
+            eprintln!("sharc: {msg}");
+            self.side.report(msg);
+        }
+    }
+
+    // TRLC-LINKS: REQ-SIM-009
+    /// Notes the words that access `a` reaches, for `judge_same_word`.
+    fn note_same_word(&mut self, a: &MoveAccess) {
+        let plus = self.side.mem.plus_layout;
+        let Some(watch) = &mut self.same_word else {
+            return;
+        };
+        let second = if a.pm.mv.write {
+            (a.implicit_ok && a.pm.ey).then(|| a.addr.wrapping_add(a.k))
+        } else {
+            a.second_load()
+        };
+        let words = [a.pm.ex.then_some(a.addr), second]
+            .map(|at| at.and_then(|at| Some((at, same_word::place(at, a.w, plus)?))));
+        watch.note(Access {
+            pm: a.pm.mv.pm,
+            write: a.pm.mv.write,
+            words,
+        });
     }
 
     // TRLC-LINKS: REQ-SIM-002
@@ -3714,6 +3773,7 @@ impl Sharc {
         if a.sp == Space::Iop {
             self.cost.iop += iop_wait(pm.mv.write, addr);
         }
+        self.note_same_word(&a);
         if pm.mv.write {
             self.move_store(&a, bus)?;
         } else {
@@ -4230,7 +4290,7 @@ impl Sharc {
         // fixed-point operand after a floating-point multiply (PGR 4-118)
         self.cost.hazard += u32::from(prev.fmul && info.fixed);
         self.cost.hazard += cond_branch_stall(insn, &prev);
-        // DM and PM accesses to the same internal block (PGR 4-110)
+        // DM and PM accesses to the same internal block (PGR 7-20)
         self.cost.hazard += self.block_pair_stall(insn);
         // back-to-back IOP peripheral writes (PGR 7-9)
         if prev.iop_write && peripheral_store(insn) {

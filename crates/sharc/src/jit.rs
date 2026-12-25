@@ -1571,8 +1571,8 @@ mod imp {
                     if let [Some(a), Some(c)] = mv {
                         ck.extra = Some(self.pair_conflict(a, c, bail));
                     }
-                    // PM (DAG2) before DM, as in `exec`
-                    for m in [mv[1], mv[0]].into_iter().flatten() {
+                    // DM (DAG1) before PM, as in `exec`
+                    for m in mv.into_iter().flatten() {
                         let x = self.check_move(m, bail);
                         ck.mvs.push(x);
                     }
@@ -1642,7 +1642,7 @@ mod imp {
             };
             self.run_computes(&u.insn.op, pes);
             self.set_transfers(u, xfer, pes);
-            for (q, reg, v) in loads {
+            for (q, reg, v) in loads.into_iter().rev() {
                 self.cur = q;
                 self.set_reg32(reg, v);
             }

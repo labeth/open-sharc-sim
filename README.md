@@ -134,6 +134,22 @@ size and contents fit one, and `x NAME N f40` shows N of them:
 More detail: `docs/architecture.md`, the crate READMEs, and `docs/open-questions.md` for what is
 not modelled yet.
 
+## Corrected results
+
+Until 25 December 2026 the simulator had two errors. Results of programs that they concern
+should be run again.
+
+- **One instruction loads and stores the same word, one over DM and the other over PM.** The simulator
+  did the PM access first; by the manual the DM access comes first (ADSP-2146x: Programming Reference
+  7-20; ADSP-2156x: 7-13 and 7-14). So such a load got the wrong one of the two words, and faults in a
+  program or a compiler could stay hidden. `SHARC_SAME_WORD=1` reports every such instruction of a run.
+- **An interrupt on the ADSP-2156x.** Every interrupt except EMUI and RSTI saves MODE1 and the
+  arithmetic flags there (4-9 and 4-73). The simulator did so only for the IRQ pins and the core timer,
+  which is right for the ADSP-2146x only. After another handler returned, the program could go on with changed
+  flags, or without SIMD.
+
+Neither point has been checked on a chip. `crates/sharc/tests/dual.s` asks a chip about the first.
+
 ## Status
 
 Usable and tested, still young. The ADSP-2146x core and peripherals are the most complete;

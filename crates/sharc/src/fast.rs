@@ -52,8 +52,8 @@ pub(crate) enum Shape {
     Nop,
     /// Compute only.
     Comp,
-    /// Optional compute with one or two data-register moves (types 1, 3, 4). PM (index 1) is
-    /// performed before DM (index 0), as in `exec`.
+    /// Optional compute with one or two data-register moves (types 1, 3, 4). DM (index 0) is
+    /// performed before PM (index 1), as in `exec`.
     Moves([Option<FMove>; 2]),
     /// `ureg = data` for a data, I, M, L or B register (type 17).
     LoadImm(Ureg, u32),
@@ -1017,6 +1017,17 @@ impl Sharc {
         room && (bs.ops.is_empty() || !self.breakpoints.contains(&bs.p))
     }
 
+    // TRLC-LINKS: REQ-SIM-009
+    /// The shape of `insn`; the general one if `Sharc::same_word` has to see its accesses.
+    fn shape_of(&self, insn: &Insn) -> Shape {
+        let both = insn.mv.iter().all(Option::is_some);
+        let stores = insn.mv.iter().flatten().any(|m| m.write);
+        if self.same_word.is_some() && both && stores {
+            return Shape::General;
+        }
+        classify(insn)
+    }
+
     // TRLC-LINKS: REQ-SIM-002
     /// Add the instruction at `bs.p` to the block being built; false when the block ends
     /// (before it, or after it: a jump, the second delay slot, the PC wrap).
@@ -1028,7 +1039,7 @@ impl Sharc {
         let Some(insn) = self.decode(word, visa) else {
             return false;
         };
-        let shape = classify(&insn);
+        let shape = self.shape_of(&insn);
         // a branch in a delay slot changes the pending target: general path
         if shape == Shape::General || (bs.slots > 0 && is_jump(shape)) {
             return false;
@@ -1852,8 +1863,9 @@ impl Sharc {
             return;
         };
         x.c += self.pair_conflict(&mv);
-        for k in [1usize, 0] {
-            if let Some(m) = mv[k] {
+        // the DM access is complete before the PM access to the same block (PGR 7-20)
+        for (k, m) in mv.into_iter().enumerate() {
+            if let Some(m) = m {
                 self.fast_move(x, (k, m), bus);
             }
         }
