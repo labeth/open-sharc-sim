@@ -30,8 +30,8 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v5
         with:
-          repository: OpenMixerProject/open-sharc-toolchain
-          ref: combined
+          repository: labeth/open-sharc-toolchain
+          ref: fa9f9a79205797201d1329e492f877865f2f2b30
           path: open-sharc-toolchain
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@master
@@ -67,8 +67,8 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v5
         with:
-          repository: OpenMixerProject/open-sharc-toolchain
-          ref: combined
+          repository: labeth/open-sharc-toolchain
+          ref: fa9f9a79205797201d1329e492f877865f2f2b30
           path: open-sharc-toolchain
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@master
@@ -106,8 +106,8 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v5
         with:
-          repository: OpenMixerProject/open-sharc-toolchain
-          ref: combined
+          repository: labeth/open-sharc-toolchain
+          ref: fa9f9a79205797201d1329e492f877865f2f2b30
           path: open-sharc-toolchain
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@master
@@ -136,8 +136,8 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v5
         with:
-          repository: OpenMixerProject/open-sharc-toolchain
-          ref: combined
+          repository: labeth/open-sharc-toolchain
+          ref: fa9f9a79205797201d1329e492f877865f2f2b30
           path: open-sharc-toolchain
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@master
@@ -174,8 +174,8 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v5
         with:
-          repository: OpenMixerProject/open-sharc-toolchain
-          ref: combined
+          repository: labeth/open-sharc-toolchain
+          ref: fa9f9a79205797201d1329e492f877865f2f2b30
           path: open-sharc-toolchain
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@master
@@ -198,8 +198,8 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v5
         with:
-          repository: OpenMixerProject/open-sharc-toolchain
-          ref: combined
+          repository: labeth/open-sharc-toolchain
+          ref: fa9f9a79205797201d1329e492f877865f2f2b30
           path: open-sharc-toolchain
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@master

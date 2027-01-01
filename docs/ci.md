@@ -13,8 +13,8 @@
 ## Sibling repository
 
 The workspace depends on `open-sharc-toolchain` by path (`../open-sharc-toolchain`). Jobs that need it
-check out `OpenMixerProject/open-sharc-toolchain` at `combined` next to this repository with
-`actions/checkout`. Credentials are not persisted in
+check out `labeth/open-sharc-toolchain` at the pinned commit (`fa9f9a79205797201d1329e492f877865f2f2b30`,
+`v0.4.0`) next to this repository with `actions/checkout`. Credentials are not persisted in
 the checkouts (`persist-credentials: false`). Cargo builds are cached with `Swatinem/rust-cache`.
 
 `scripts/ci-local.sh` runs every job of the workflows on this machine, one at a time under a
