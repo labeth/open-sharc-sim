@@ -51,29 +51,43 @@ fn put(b: &mut [u8], p: usize, v: u32) {
     b[p..p + 4].copy_from_slice(&v.to_le_bytes());
 }
 
-// Independently constructed ELF32 fixture. Names intentionally carry no width hints.
-fn fixture(pm: bool, stride: usize) -> Vec<u8> {
+// Independently constructed ELF32 fixture for `chip`. Names intentionally carry no width hints.
+fn fixture_for(chip: Chip, pm: bool, stride: usize) -> Vec<u8> {
     let mut b = vec![0; 52 + 64 + 7 * 40];
+    let code_addr = chip.spec().mem.ivt_ram_pm;
+    let data_addr: u32 = if pm {
+        0xC_02D0
+    } else {
+        match chip {
+            Chip::Adsp21371 => 0xB_8000,
+            Chip::Adsp21469 | Chip::Adsp21489 | Chip::Adsp21569 => 0xB_2000,
+        }
+    };
+    let dxe_name = chip.spec().dxe_cpu_name.unwrap();
     b[..7].copy_from_slice(b"\x7fELF\x01\x01\x01");
     b[16..20].copy_from_slice(&[2, 0, 0x85, 0]);
     put(&mut b, 20, 1);
-    put(&mut b, 24, 0x90000);
+    put(&mut b, 24, code_addr);
     put(&mut b, 28, 52);
     put(&mut b, 32, 116);
     b[40..52].copy_from_slice(&[52, 0, 32, 0, 2, 0, 40, 0, 7, 0, 1, 0]);
     let names = b"\0x\0y\0z\0a\0b\0c\0_main\0value\0";
-    let addr: u32 = if pm { 0xc02d0 } else { 0xb8000 };
     let mut seg = vec![];
     for row in [
-        [0x90000, 0x90000, 1, 1, 0, 48],
-        [addr, addr + 3, if pm { 1 } else { 2 }, 1, 0, 32],
+        [code_addr, code_addr, 1, 1, 0, 48],
+        [data_addr, data_addr + 3, if pm { 1 } else { 2 }, 1, 0, 32],
     ] {
         for v in row {
             seg.extend(v.to_le_bytes());
         }
     }
-    let mut attrs =
-        b"A\0\0\0\0AnonADI\0\x01\x17\0\0\0\x04ADSP-21371\0\x05\x04\x06\x0e\x08\x01".to_vec();
+    let mut file_rec = vec![0x04];
+    file_rec.extend_from_slice(dxe_name.as_bytes());
+    file_rec.extend_from_slice(b"\0\x05\x04\x06\x0e\x08\x01");
+    let mut attrs = b"A\0\0\0\0AnonADI\0".to_vec();
+    attrs.push(1);
+    attrs.extend(((file_rec.len() + 5) as u32).to_le_bytes());
+    attrs.extend(file_rec);
     for (index, bus, width) in [(2, 2, 48), (3, if pm { 2 } else { 1 }, 32)] {
         attrs.extend([2, 13, 0, 0, 0, index, 0, 0x12, bus, 0x13, width, 0x19, 2]);
     }
@@ -81,12 +95,12 @@ fn fixture(pm: bool, stride: usize) -> Vec<u8> {
     put(&mut attrs, 1, size);
     let mut symbols = vec![0; 48];
     put(&mut symbols, 16, 13);
-    put(&mut symbols, 20, 0x90000);
+    put(&mut symbols, 20, code_addr);
     put(&mut symbols, 24, 1);
     symbols[28] = 0x12;
     symbols[30] = 2;
     put(&mut symbols, 32, 19);
-    put(&mut symbols, 36, addr);
+    put(&mut symbols, 36, data_addr);
     put(&mut symbols, 40, 4);
     symbols[44] = 0x11;
     symbols[46] = 3;
@@ -97,8 +111,8 @@ fn fixture(pm: bool, stride: usize) -> Vec<u8> {
     }
     for (i, ty, flags, address, payload, entsize, link) in [
         (1, 3, 0, 0, names.to_vec(), 0, 0),
-        (2, 1, 6, 0x90000, vec![0; 6], 1, 0),
-        (3, 1, 3, addr, data, 1, 0),
+        (2, 1, 6, code_addr, vec![0; 6], 1, 0),
+        (3, 1, 3, data_addr, data, 1, 0),
         (4, 0x70000003, 0, 0, seg, 24, 1),
         (5, 0x70000002, 0, 0, attrs, 0, 0),
         (6, 2, 0, 0, symbols, 16, 1),
@@ -142,6 +156,80 @@ fn fixture(pm: bool, stride: usize) -> Vec<u8> {
         }
     }
     b
+}
+
+fn fixture(pm: bool, stride: usize) -> Vec<u8> {
+    fixture_for(Chip::Adsp21371, pm, stride)
+}
+
+#[test]
+fn dxe_loader_supports_multiple_chips_generically() {
+    for chip in [Chip::Adsp21371, Chip::Adsp21469, Chip::Adsp21489] {
+        let b = fixture_for(chip, false, 5);
+        let mut d = Debugger::new(Sharc::new(chip.spec().clock.default_cclk_hz));
+        d.load_program(&b).unwrap();
+        assert_eq!(d.sim.chip(), chip);
+        let data_addr = d.lookup("value").unwrap();
+        assert_eq!(
+            d.sim
+                .side
+                .mem
+                .read(data_addr, sharc::mem::Width::W32)
+                .unwrap(),
+            0x12345678
+        );
+    }
+}
+
+#[test]
+fn fuzz_malformed_and_mutated_dxe_inputs_never_panic() {
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = || -> u64 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let opts = elf::dxe::Options::default();
+    // 1. Pure random inputs across sizes 0..=512 (including forced ELF+SHARC magic prefix).
+    for case in 0..800usize {
+        let len = (next() as usize) % 513;
+        let mut buf: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+        if case % 2 == 0 && buf.len() >= 20 {
+            buf[..7].copy_from_slice(b"\x7fELF\x01\x01\x01");
+            buf[16..20].copy_from_slice(&[2, 0, 0x85, 0]);
+        }
+        let res = elf::dxe::parse(&buf, &opts);
+        assert!(res.is_err(), "random case {case} unexpectedly parsed");
+    }
+    // 2. Single- and multi-byte mutations + integer-overflow header fields on valid fixtures.
+    let bases = [
+        fixture_for(Chip::Adsp21371, false, 5),
+        fixture_for(Chip::Adsp21469, true, 6),
+        fixture_for(Chip::Adsp21489, false, 4),
+    ];
+    for base in &bases {
+        for _ in 0..600 {
+            let mut m = base.clone();
+            let flips = 1 + (next() as usize % 4);
+            for _ in 0..flips {
+                let pos = next() as usize % m.len();
+                m[pos] = match next() & 3 {
+                    0 => 0,
+                    1 => 0xFF,
+                    2 => m[pos].wrapping_add(1),
+                    _ => next() as u8,
+                };
+            }
+            if let Ok(obj) = elf::dxe::parse(&m, &opts) {
+                let mut s = Sharc::new(450_000_000);
+                if let Some(c) = elf::chip_of(&obj) {
+                    s.set_chip(c);
+                }
+                let _ = elf::dxe::load(&mut s, &m, &opts);
+            }
+        }
+    }
 }
 
 #[test]
