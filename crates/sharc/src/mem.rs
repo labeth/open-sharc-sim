@@ -290,7 +290,8 @@ impl CodeSpan {
             return locate_for(addr, w, chip);
         }
         let k = shorts(w);
-        let first = addr.wrapping_mul(k as u32) as usize;
+        // the external memory counts its units in 32 bits
+        let first = (k * addr as usize) & 0xFFFF_FFFF;
         Some((Self::EXTERNAL, first, k))
     }
 
