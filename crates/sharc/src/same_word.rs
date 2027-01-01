@@ -135,9 +135,14 @@ fn device_bounds_preserve_only_real_sram_aliases() {
         place_in(0x9_0000, Width::W48, &m).unwrap(),
         place_in(0x9_8000, Width::W32, &m).unwrap()
     ));
-    assert_eq!(place_in(0x9_0000, Width::W32, &m), None);
-    assert_eq!(place_in(0x9_1555, Width::W48, &m), None);
-    assert_eq!(place_in(0x8_0000, Width::W48, &m), None);
+    assert_eq!(
+        [
+            place_in(0x9_0000, Width::W32, &m),
+            place_in(0x9_1555, Width::W48, &m),
+            place_in(0x8_0000, Width::W48, &m),
+        ],
+        [None; 3]
+    );
     assert_eq!(
         place_in(0x40_0000, Width::W32, &m),
         place(0x40_0000, Width::W32, false)

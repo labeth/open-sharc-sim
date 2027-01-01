@@ -761,12 +761,22 @@ impl BlockRun {
     }
 
     // TRLC-LINKS: REQ-SIM-002
+    /// Whether an `XMove` of `reg` in SIMD also accesses `addr + 1` in PEy.
+    #[inline]
+    fn xmove_has_y(simd: bool, reg: Ureg, write: bool) -> bool {
+        if !simd {
+            return false;
+        }
+        reg.is_dreg() || (write && reg.is_dag())
+    }
+
+    // TRLC-LINKS: REQ-SIM-002
     /// An `XMove` access of `reg` at `a` the block tier serves.
     fn xmove_ok(&self, a: u32, reg: Ureg, write: bool) -> bool {
         if self.ext_ok(a) {
             return true;
         }
-        let has_y = self.simd && (reg.is_dreg() || (write && reg.is_dag()));
+        let has_y = Self::xmove_has_y(self.simd, reg, write);
         self.nw_ok(a) && (!has_y || self.nw_ok(a.wrapping_add(1)))
     }
 
@@ -1590,25 +1600,31 @@ impl Sharc {
     /// (SISD) external 32-bit accesses, and a jump does not leave the loop body.
     fn uop_ready(&self, r: &BlockRun, u: &Uop) -> bool {
         match u.shape {
-            Shape::Moves(mv) => mv.iter().flatten().all(|m| {
-                let i = self.core.dag.i[m.i as usize];
-                let a = if m.post {
-                    i
-                } else {
-                    i.wrapping_add(self.md(m))
-                };
-                r.data_ok(a) && (!m.write || !self.write_hits_code(a, r.simd))
-            }),
+            Shape::Moves(mv) => mv.iter().flatten().all(|m| self.fmove_ready(r, m)),
             Shape::Jump(t) | Shape::JumpDb { t, cj: false } => {
                 r.lend == u32::MAX || !self.leaves_loop(u.pc, self.target(u.pc, t))
             }
-            Shape::XMove { addr, reg, write } => {
-                let a = self.xaddr(addr).0;
-                let has_y = r.simd && (reg.is_dreg() || (write && reg.is_dag()));
-                r.xmove_ok(a, reg, write) && (!write || !self.write_hits_code(a, has_y))
-            }
+            Shape::XMove { addr, reg, write } => self.xmove_ready(r, (addr, reg, write)),
             _ => true,
         }
+    }
+
+    // TRLC-LINKS: REQ-SIM-002
+    fn fmove_ready(&self, r: &BlockRun, m: &FMove) -> bool {
+        let i = self.core.dag.i[m.i as usize];
+        let a = if m.post {
+            i
+        } else {
+            i.wrapping_add(self.md(m))
+        };
+        r.data_ok(a) && (!m.write || !self.write_hits_code(a, r.simd))
+    }
+
+    // TRLC-LINKS: REQ-SIM-002
+    fn xmove_ready(&self, r: &BlockRun, (addr, reg, write): (Addr, Ureg, bool)) -> bool {
+        let a = self.xaddr(addr).0;
+        let has_y = BlockRun::xmove_has_y(r.simd, reg, write);
+        r.xmove_ok(a, reg, write) && (!write || !self.write_hits_code(a, has_y))
     }
 
     // TRLC-LINKS: REQ-SIM-002
@@ -2083,7 +2099,7 @@ impl Sharc {
     /// DAG store in SIMD); the values loaded.
     fn xmove_int(&mut self, x: &UopRun, xm: XMoveAt) -> Option<(u32, Option<u32>)> {
         let (b, s) = self.side.mem.nw32_ram(xm.a).expect("checked");
-        let has_y = x.simd && (xm.reg.is_dreg() || (xm.write && xm.reg.is_dag()));
+        let has_y = BlockRun::xmove_has_y(x.simd, xm.reg, xm.write);
         let y = has_y.then(|| {
             self.side
                 .mem

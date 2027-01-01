@@ -88,12 +88,16 @@ mod tests {
     // TRLC-LINKS: REQ-SIM-090
     #[test]
     fn mchip_names() {
-        assert_eq!(mchip("-mcpu=adsp-21371"), Some(Ok(Chip::Adsp21371)));
-        assert_eq!(mchip("-mcpu=adsp-21469"), Some(Ok(Chip::Adsp21469)));
-        assert_eq!(mchip("-mcpu=adsp-21489"), Some(Ok(Chip::Adsp21489)));
-        assert_eq!(mchip("-mcpu=adsp-21569"), Some(Ok(Chip::Adsp21569)));
+        for (arg, want) in [
+            ("-mcpu=adsp-21371", Some(Ok(Chip::Adsp21371))),
+            ("-mcpu=adsp-21469", Some(Ok(Chip::Adsp21469))),
+            ("-mcpu=adsp-21489", Some(Ok(Chip::Adsp21489))),
+            ("-mcpu=adsp-21569", Some(Ok(Chip::Adsp21569))),
+            ("-m", None),
+        ] {
+            assert_eq!(mchip(arg), want);
+        }
         assert!(mchip("-mcpu=z80").is_some_and(|r| r.is_err()));
-        assert_eq!(mchip("-m"), None);
     }
 
     // TRLC-LINKS: REQ-SIM-090

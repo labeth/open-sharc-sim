@@ -79,81 +79,60 @@ fn assemble_pm48(src: &str) -> Vec<u64> {
         .clone()
 }
 
+fn build_final_init_stream(chip: Chip, user_insn: u64) -> Vec<u8> {
+    let ivt = chip.spec().mem.ivt_ram_pm;
+    let rsti = ivt + 4;
+    let mut kernel = [0u64; 256];
+    let head = assemble_pm48(&format!(
+        ".section .text\nNOP; NOP; NOP;\nDO (PC, 1) UNTIL EQ;\nNOP;\nJUMP {rsti:#x};\n"
+    ));
+    kernel[..head.len()].copy_from_slice(&head);
+    kernel[4] = 0x3973_2D80_2000; // R0=R0-R0, DM(I4,M5)=R9, PM(I12,M13)=R11
+    let isr = assemble_pm48(&format!(".section .text\nJUMP {:#x};\n", ivt + 0x40));
+    kernel[0x20] = isr[0]; // P1I vector (offset 8 * 4 = 0x20)
+    let init = assemble_pm48(&format!(
+        ".section .text
+        R1 = 0x100200; DM(0x30024) = R1; NOP;
+        R9 = {:#x}; I4 = {rsti:#x}; M5 = 0;
+        I12 = 0x30024; M13 = 0; R11 = 0x100000;
+        JUMP {:#x};
+        ",
+        (user_insn >> 16) as u32,
+        ivt + 3
+    ));
+    kernel[0x40..0x40 + init.len()].copy_from_slice(&init);
+    pack_boot_kernel(&kernel)
+}
+
 // TRLC-LINKS: REQ-SIM-015, REQ-SIM-002
 /// End-to-end SPI slave boot on every classic chip (ADSP-21371, ADSP-21469, ADSP-21489),
 /// in both exact and fast tiers: the SPI DMA loads a 256-instruction kernel that runs the
-/// `FINAL_INIT` self-rewriting loop at the reset vector, patches it to user code, jumps
-/// back to the reset vector, and runs user code to `IDLE`.
+/// `FINAL_INIT` self-rewriting loop at the reset vector, patches it to user code, and jumps
+/// back to execute the patched user instruction.
 #[test]
 fn boot_spi_runs_final_init_and_user_code_in_both_tiers() {
+    let user_insn = assemble_pm48(".section .text\nR5 = 0x550000;\n")[0];
+    assert_eq!(user_insn & 0xFFFF, 0);
     for chip in CLASSIC_CHIPS {
-        let ivt = chip.spec().mem.ivt_ram_pm;
-        let rsti = ivt + 4;
-        // User instruction placed at `rsti` by FINAL_INIT (low 16 bits are 0 so 32-bit R9 holds it).
-        let user_insn = assemble_pm48(".section .text\nR5 = 0x550000;\n")[0];
-        assert_eq!(user_insn & 0xFFFF, 0);
-        // Assemble each block at its exact slot in the 256-word kernel.
-        // SPI slave boot wakes via P1I (vector index 8 -> offset 0x20, HWR 24-15).
-        let mut kernel = [0u64; 256];
-        let head = assemble_pm48(&format!(
-            ".section .text
-            NOP; NOP; NOP;
-            DO (PC, 1) UNTIL EQ;
-            NOP;
-            JUMP {rsti:#x};
-            "
-        ));
-        kernel[..head.len()].copy_from_slice(&head);
-        kernel[4] = 0x3973_2D80_2000; // R0=R0-R0, DM(I4,M5)=R9, PM(I12,M13)=R11
-        let isr = assemble_pm48(&format!(".section .text\nJUMP {:#x};\n", ivt + 0x40));
-        kernel[0x20] = isr[0]; // P1I vector (offset 8 * 4 = 0x20)
-        let init = assemble_pm48(&format!(
-            ".section .text
-            R1 = 0x100200;
-            DM(0x30024) = R1;
-            NOP;
-            R9 = {:#x};
-            I4 = {rsti:#x};
-            M5 = 0;
-            I12 = 0x30024;
-            M13 = 0;
-            R11 = 0x100000;
-            JUMP {:#x};
-            ",
-            (user_insn >> 16) as u32,
-            ivt + 3
-        ));
-        kernel[0x40..0x40 + init.len()].copy_from_slice(&init);
-        let stream = pack_boot_kernel(&kernel);
+        let rsti = chip.spec().mem.ivt_ram_pm + 4;
+        let stream = build_final_init_stream(chip, user_insn);
         for slow in [true, false] {
             let mut core = Sharc::new(chip.spec().clock.default_cclk_hz);
             core.set_chip(chip);
             core.slow_only = slow;
             let mut board = Board::new(&mut core, 24_576_000);
             board.boot_spi(&mut core, &stream, 20_000_000).unwrap();
-            // After SPI DMA completes, P1I fires -> init -> FINAL_INIT patches `rsti` ->
-            // JUMP rsti executes `R5 = 0x550000` -> falls through to `rsti + 1`.
             core.breakpoints.insert(rsti + 1);
             let first = core.run(&mut board, 50_000, None);
             assert_eq!(
-                first.reason,
-                Stop::Breakpoint(rsti + 1),
+                (first.reason, (core.core.pe[0].r[5] >> 8) as u32),
+                (Stop::Breakpoint(rsti + 1), 0),
                 "{chip} slow={slow}"
-            );
-            assert_eq!(
-                (core.core.pe[0].r[5] >> 8) as u32,
-                0,
-                "{chip} slow={slow}: patched insn must not run inside FINAL_INIT"
             );
             let second = core.run(&mut board, 50_000, None);
             assert_eq!(
-                second.reason,
-                Stop::Breakpoint(rsti + 1),
-                "{chip} slow={slow}"
-            );
-            assert_eq!(
-                (core.core.pe[0].r[5] >> 8) as u32,
-                0x550000,
+                (second.reason, (core.core.pe[0].r[5] >> 8) as u32),
+                (Stop::Breakpoint(rsti + 1), 0x550000),
                 "{chip} slow={slow}"
             );
         }

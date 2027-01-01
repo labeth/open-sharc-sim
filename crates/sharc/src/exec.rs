@@ -2402,20 +2402,34 @@ impl Sharc {
     /// The instruction word at `pc`: from the prefetch queue (dropping what is before it) or
     /// fetched (the queue cleared).
     fn next_word(&mut self, pc: u32, bus: &mut dyn SharcBus) -> Result<(u64, bool), Stop> {
-        if let Some(Prefetch::LoopStore { end, word, last }) = self.core.prefetch.first().copied() {
-            if self.core.insns > last || self.core.loop_top().is_none_or(|l| l.end() != end) {
-                self.core.prefetch.clear();
-            } else if pc == end {
-                return Ok((word, false));
-            }
-        } else {
-            while let Some(Prefetch::Idle(addr, word, visa)) = self.core.prefetch.pop() {
-                if pc == addr {
-                    return Ok((word, visa));
-                }
-            }
+        if let Some(word) = self.prefetch_word(pc) {
+            return Ok(word);
         }
         self.fetch(pc, bus)
+    }
+
+    // TRLC-LINKS: REQ-SIM-002
+    fn prefetch_word(&mut self, pc: u32) -> Option<(u64, bool)> {
+        if let Some(Prefetch::LoopStore { end, word, last }) = self.core.prefetch.first().copied() {
+            let stale =
+                self.core.insns > last || self.core.loop_top().is_none_or(|l| l.end() != end);
+            if stale {
+                self.core.prefetch.clear();
+                return None;
+            }
+            return (pc == end).then_some((word, false));
+        }
+        self.prefetch_idle_word(pc)
+    }
+
+    // TRLC-LINKS: REQ-SIM-002
+    fn prefetch_idle_word(&mut self, pc: u32) -> Option<(u64, bool)> {
+        while let Some(Prefetch::Idle(addr, word, visa)) = self.core.prefetch.pop() {
+            if pc == addr {
+                return Some((word, visa));
+            }
+        }
+        None
     }
 
     // TRLC-LINKS: REQ-SIM-002
@@ -3940,11 +3954,19 @@ impl Sharc {
         let before = track.then(|| self.side.mem.read48(pc).ok()).flatten();
         if a.pm.ex {
             let v = self.store_value(mv.reg, a.w);
-            self.write_move_slot(a.addr, a.w, v, bus)?;
+            self.write_move_slot(
+                MemWrite {
+                    addr: a.addr,
+                    w: a.w,
+                    v,
+                },
+                bus,
+            )?;
         }
         if let Some(src) = a.second_store() {
             let v = self.store_value(src, a.w);
-            self.write_move_slot(a.addr.wrapping_add(a.k), a.w, v, bus)?;
+            let addr = a.addr.wrapping_add(a.k);
+            self.write_move_slot(MemWrite { addr, w: a.w, v }, bus)?;
         }
         if let Some(word) = before {
             if self.side.mem.read48(pc).ok() != Some(word) {
@@ -3963,20 +3985,12 @@ impl Sharc {
     /// has switched back to 32-bit mode (e.g. `FINAL_INIT` clearing `SYSCTL.IMDW0`), a write
     /// that now lands in internal ROM or reserved space is ignored as on silicon instead of
     /// halting.
-    fn write_move_slot(
-        &mut self,
-        addr: u32,
-        w: Width,
-        v: u64,
-        bus: &mut dyn SharcBus,
-    ) -> Result<(), MemErr> {
-        let r = self
-            .core
-            .mem_write(MemWrite { addr, w, v }, &mut self.side, bus);
+    fn write_move_slot(&mut self, wr: MemWrite, bus: &mut dyn SharcBus) -> Result<(), MemErr> {
+        let r = self.core.mem_write(wr, &mut self.side, bus);
         if let Err(MemErr::Fault(f)) = r {
             let in_loop_store = matches!(
                 self.core.prefetch.first(),
-                Some(Prefetch::LoopStore { end, .. }) if *end == self.core.pc && addr == *end
+                Some(Prefetch::LoopStore { end, .. }) if *end == self.core.pc && wr.addr == *end
             );
             if in_loop_store && matches!(f.region, mem::Region::Rom | mem::Region::Reserved) {
                 return Ok(());

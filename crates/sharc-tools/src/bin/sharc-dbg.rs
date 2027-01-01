@@ -297,7 +297,7 @@ fn main() {
     let mut d = debugger(&o);
     let mut board = attach(&mut d, o.board, o.clkin_hz);
     if let Some(path) = &o.boot {
-        run_spi_boot(&mut d, board.as_mut().unwrap(), path, o.spi_hz);
+        run_spi_boot(&mut d, board.as_mut().unwrap(), (path, o.spi_hz));
     }
     let dbg = Session {
         d,
@@ -316,7 +316,7 @@ fn main() {
 }
 
 // TRLC-LINKS: REQ-SIM-015
-fn run_spi_boot(d: &mut Debugger, board: &mut Board, path: &str, spi_hz: Option<u64>) {
+fn run_spi_boot(d: &mut Debugger, board: &mut Board, (path, spi_hz): (&str, Option<u64>)) {
     let result = std::fs::read(path)
         .map_err(|e| e.to_string())
         .and_then(|bytes| board.boot_spi(&mut d.sim, &bytes, spi_hz.unwrap_or(20_000_000)));
@@ -486,7 +486,7 @@ fn cmd_io(s: &mut Session, w: &[&str]) {
         print_io_help();
         return;
     };
-    if !dispatch_io(b, &mut s.d.sim.side, w.get(1).copied(), &args) {
+    if !dispatch_io(b, &mut s.d.sim.side, (w.get(1).copied(), &args)) {
         print_io_help();
     }
 }
@@ -500,8 +500,7 @@ fn print_io_help() {
 fn dispatch_io(
     b: &mut Board,
     side: &mut sharc::mem::CoreSide,
-    sub: Option<&str>,
-    args: &[u32],
+    (sub, args): (Option<&str>, &[u32]),
 ) -> bool {
     let now = side.now();
     let mut link = Link(side, &mut b.peers);
@@ -521,7 +520,7 @@ fn dispatch_io(
         (Some("spi"), &[word]) => {
             println!("{:#010x}", b.chip.spi_slave_xfer(0, (word, 32), &mut link))
         }
-        _ => return dispatch_io_pins(&mut b.chip, &mut link, now, sub, args),
+        _ => return dispatch_io_pins(&mut b.chip, &mut link, (sub, args)),
     }
     true
 }
@@ -530,11 +529,10 @@ fn dispatch_io(
 fn dispatch_io_pins(
     chip: &mut adsp2146x::Adsp2146x,
     link: &mut Link<'_>,
-    now: sim_core::Ps,
-    sub: Option<&str>,
-    args: &[u32],
+    (sub, args): (Option<&str>, &[u32]),
 ) -> bool {
     use adsp2146x::{AudioClockPins, ExtAudioClock, Port};
+    let now = link.0.now();
     match (sub, args) {
         (Some("dai"), &[pin @ 1..=20, level @ 0..=1]) => {
             chip.set_pin((Port::Dai, pin as u8), level != 0, link);

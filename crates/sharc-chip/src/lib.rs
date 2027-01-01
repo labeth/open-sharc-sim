@@ -392,18 +392,22 @@ mod tests {
         assert_eq!(Chip::parse("adsp-99999"), None);
     }
 
+    fn check_block(m: &MemMap, b: usize, blk: BlockMem) {
+        assert!(blk.ram.0 <= blk.ram.1 && blk.ram.1 < 0x4_0000);
+        assert!(m.is_ram(b, blk.ram.0) && m.is_ram(b, blk.ram.1));
+        if let Some((rlo, rhi)) = blk.rom {
+            assert!(rlo <= rhi && rhi < blk.ram.0);
+            assert!(m.is_rom(b, rlo) && !m.is_ram(b, rlo));
+        }
+    }
+
     // TRLC-LINKS: REQ-SIM-002
     #[test]
     fn sram_and_rom_bounds_are_disjoint_and_inside_block() {
         for chip in Chip::ALL {
             let m = &chip.spec().mem;
-            for (b, blk) in m.blocks.iter().enumerate() {
-                assert!(blk.ram.0 <= blk.ram.1 && blk.ram.1 < 0x4_0000);
-                assert!(m.is_ram(b, blk.ram.0) && m.is_ram(b, blk.ram.1));
-                if let Some((rlo, rhi)) = blk.rom {
-                    assert!(rlo <= rhi && rhi < blk.ram.0);
-                    assert!(m.is_rom(b, rlo) && !m.is_ram(b, rlo));
-                }
+            for (b, &blk) in m.blocks.iter().enumerate() {
+                check_block(m, b, blk);
             }
         }
     }

@@ -386,6 +386,13 @@ const BLOCK_WRITES: [(regs::Blk, WriteFn); 19] = [
     (regs::Blk::Pwm, Adsp2146x::pwm_write),
 ];
 
+// TRLC-LINKS: REQ-SIM-008
+fn is_ddr2_reg_name(name: &str) -> bool {
+    name.starts_with("DDR2")
+        || name.starts_with("DLL")
+        || matches!(name, "BMAX" | "BCOUNT" | "SYSTAT")
+}
+
 impl Adsp2146x {
     // TRLC-LINKS: REQ-SIM-008
     /// Builds an ADSP-21469 peripheral set; call [`Adsp2146x::reset`] with `ResetKind::PowerOn`
@@ -490,20 +497,13 @@ impl Adsp2146x {
     /// Whether appendix B entry `(name, addr)` belongs to a block absent on this chip.
     fn reg_absent(&self, name: &str, addr: u32) -> Option<&'static str> {
         let spec = self.spec();
-        let no_ddr2 = !matches!(spec.ext_mem.kind, ExtMemKind::Ddr2);
-        let ddr2_reg = name.starts_with("DDR2")
-            || name.starts_with("DLL")
-            || matches!(name, "BMAX" | "BCOUNT" | "SYSTAT");
-        if no_ddr2 && ddr2_reg {
+        if !matches!(spec.ext_mem.kind, ExtMemKind::Ddr2) && is_ddr2_reg_name(name) {
             return Some("ADSP-2146x");
         }
         if !spec.periph.has_link_ports && (0x4C00..=0x4C3F).contains(&addr) {
             return Some("ADSP-2146x");
         }
-        if !spec.clock.has_pmctl1 && name == "PMCTL1" {
-            return Some("ADSP-214xx");
-        }
-        None
+        (!spec.clock.has_pmctl1 && name == "PMCTL1").then_some("ADSP-214xx")
     }
 
     // TRLC-LINKS: REQ-SIM-008

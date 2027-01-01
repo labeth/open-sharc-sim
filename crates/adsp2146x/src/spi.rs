@@ -233,6 +233,16 @@ fn spi_sigs(u: usize) -> (u16, u16, u16, u16) {
     }
 }
 
+// TRLC-LINKS: REQ-SIM-008
+fn spi_write_mask(k: usize, wm: u32, periph: &sharc_chip::PeriphSpec) -> u32 {
+    match k {
+        CTL => wm & !periph.spi_ctl_exclude,
+        DMAC => wm & !periph.spi_dmac_exclude,
+        BAUD => periph.spi_baud_mask,
+        _ => wm,
+    }
+}
+
 impl Adsp2146x {
     // TRLC-LINKS: REQ-SIM-008
     pub(crate) fn spi_init(&mut self) {
@@ -271,12 +281,7 @@ impl Adsp2146x {
         for (k, &(off, rst, wm, fl)) in SPI_REGS.iter().enumerate() {
             // SPIFLG resets differently on SPIB
             let rst = if k == FLG && u == 1 { 0x0F00 } else { rst };
-            let wm = match k {
-                CTL => wm & !periph.spi_ctl_exclude,
-                DMAC => wm & !periph.spi_dmac_exclude,
-                BAUD => periph.spi_baud_mask,
-                _ => wm,
-            };
+            let wm = spi_write_mask(k, wm, &periph);
             reg[k] = self.r.add(
                 (b + off, spi_reg_name(k, u)),
                 (rst, wm, 0, fl),

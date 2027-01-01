@@ -31,19 +31,25 @@ fn arm(t: &mut T) {
 #[test]
 fn variant_reset_and_register_ownership() {
     let mut t = chip(3);
-    assert_eq!(t.p.cclk_hz(), 200_000_000);
-    assert_eq!(t.p.spec().mem.ivt_ram_nw, IVT_NW_21489);
-    assert_eq!(t.rd(0x1800), 0x0102_000A);
-    assert_eq!(t.rd(0x1802), 0x3081A);
-    assert_eq!(t.rd(0x1803), 8);
-    assert!(!t.p.ddr2_ready());
-    assert!(!t.p.sdram_ready());
-    assert!(t.p.reg_addr("DDR2CTL0").is_none());
-    assert!(t.p.reg_addr("LCTL0").is_none());
+    assert_eq!(
+        (t.p.cclk_hz(), t.p.spec().mem.ivt_ram_nw),
+        (200_000_000, IVT_NW_21489)
+    );
+    assert_eq!(
+        (t.rd(0x1800), t.rd(0x1802), t.rd(0x1803)),
+        (0x0102_000A, 0x3081A, 8)
+    );
+    assert_eq!(
+        (
+            t.p.ddr2_ready(),
+            t.p.sdram_ready(),
+            t.p.reg_addr("DDR2CTL0"),
+            t.p.reg_addr("LCTL0"),
+        ),
+        (false, false, None, None)
+    );
     t.wr(0x1812, 0x18018);
-    assert_eq!(t.rd(0x1812), 0);
-    // The original variant must not acquire SDRAM registers.
-    assert!(T::noboot().p.reg_addr("SDCTL").is_none());
+    assert_eq!((t.rd(0x1812), T::noboot().p.reg_addr("SDCTL")), (0, None));
 }
 
 #[test]

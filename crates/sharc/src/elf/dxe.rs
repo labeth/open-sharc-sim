@@ -37,6 +37,13 @@ pub struct Options {
     pub entry: Option<u32>,
 }
 
+/// Byte span inside an ELF image.
+#[derive(Clone, Copy)]
+struct Span {
+    off: u32,
+    len: u32,
+}
+
 /// Parsed raw ELF32 tables and processor-specific metadata slices.
 struct RawElf<'a> {
     bytes: &'a [u8],
@@ -64,6 +71,14 @@ struct SegmentRow {
     bits: u32,
 }
 
+/// Validated metadata needed to infer strides and emit sections.
+struct StrideCtx<'a> {
+    sh: &'a [[u32; 10]],
+    attrs: &'a BTreeMap<usize, (bool, u8)>,
+    segments: &'a [SegmentRow],
+    extents: &'a [u32],
+}
+
 /// Validated metadata needed to emit sections and symbols.
 struct Plan<'a> {
     raw: &'a RawElf<'a>,
@@ -73,12 +88,21 @@ struct Plan<'a> {
     options: &'a Options,
 }
 
+/// Allocated section geometry checked against `segmentInfo` and `PT_LOAD`.
+#[derive(Clone, Copy)]
+struct SecGeom {
+    pm: bool,
+    bits: u8,
+    words: u32,
+}
+
 // TRLC-LINKS: REQ-SIM-002
-fn range<'a>(b: &'a [u8], off: u32, len: u32, what: &str) -> Result<&'a [u8], String> {
-    let end = off
-        .checked_add(len)
+fn range<'a>(b: &'a [u8], span: Span, what: &str) -> Result<&'a [u8], String> {
+    let end = span
+        .off
+        .checked_add(span.len)
         .ok_or_else(|| format!("DXE {what} range overflows u32"))?;
-    b.get(off as usize..end as usize)
+    b.get(span.off as usize..end as usize)
         .ok_or_else(|| format!("DXE {what} extends past end of file"))
 }
 
@@ -113,15 +137,14 @@ fn cstr<'a>(b: &'a [u8], off: u32, what: &str) -> Result<&'a str, String> {
 // TRLC-LINKS: REQ-SIM-002
 fn read_words<const N: usize>(
     b: &[u8],
-    off: u32,
-    count: u16,
+    (off, count): (u32, u16),
     what: &str,
 ) -> Result<Vec<[u32; N]>, String> {
-    let stride = (N * 4) as u32;
-    let total = u32::from(count)
+    let stride = u32::try_from(N * 4).map_err(|_| format!("DXE {what} stride overflow"))?;
+    let len = u32::from(count)
         .checked_mul(stride)
         .ok_or_else(|| format!("DXE {what} size overflow"))?;
-    let bytes = range(b, off, total, what)?;
+    let bytes = range(b, Span { off, len }, what)?;
     let mut rows = Vec::with_capacity(usize::from(count));
     for chunk in bytes.chunks_exact(N * 4) {
         let mut row = [0u32; N];
@@ -174,7 +197,7 @@ fn validate_sections_in_ram(sim: &crate::Sharc, sections: &[Section]) -> Result<
     for sec in sections.iter().filter(|s| s.flags.alloc) {
         let w = super::section_width(sec.width)
             .ok_or_else(|| format!("DXE section {} has unsupported width", sec.name))?;
-        reserve_section(sim, sec, w, &mut occupied)?;
+        reserve_section(sim, (sec, w), &mut occupied)?;
     }
     Ok(())
 }
@@ -182,8 +205,7 @@ fn validate_sections_in_ram(sim: &crate::Sharc, sections: &[Section]) -> Result<
 // TRLC-LINKS: REQ-SIM-002
 fn reserve_section(
     sim: &crate::Sharc,
-    sec: &Section,
-    w: crate::mem::Width,
+    (sec, w): (&Section, crate::mem::Width),
     occupied: &mut BTreeSet<(usize, usize)>,
 ) -> Result<(), String> {
     for k in 0..sec.size {
@@ -191,16 +213,25 @@ fn reserve_section(
             .addr
             .checked_add(k)
             .ok_or_else(|| format!("DXE section {} address overflow", sec.name))?;
-        let (bank, short, count) = sim.side.mem.locate_ram(addr, w).ok_or_else(|| {
+        let loc = sim.side.mem.locate_ram(addr, w).ok_or_else(|| {
             format!(
                 "DXE section {}: destination {addr:#x} is not internal SRAM",
                 sec.name
             )
         })?;
-        for n in short..short + count {
-            if !occupied.insert((bank, n)) {
-                return Err("DXE sections overlap through physical memory aliases".into());
-            }
+        mark_shorts(loc, occupied)?;
+    }
+    Ok(())
+}
+
+// TRLC-LINKS: REQ-SIM-002
+fn mark_shorts(
+    (bank, short, count): (usize, usize, usize),
+    occupied: &mut BTreeSet<(usize, usize)>,
+) -> Result<(), String> {
+    for n in short..short + count {
+        if !occupied.insert((bank, n)) {
+            return Err("DXE sections overlap through physical memory aliases".into());
         }
     }
     Ok(())
@@ -215,10 +246,13 @@ pub fn parse(b: &[u8], options: &Options) -> Result<Object, String> {
     let segments = parse_segments(raw.segments)?;
     validate_nobits_policy(&raw.sh, options)?;
     let extents = symbol_extents(&raw)?;
-    let strides = [
-        infer_stride(&raw.sh, &attrs.sections, &segments, &extents, false)?,
-        infer_stride(&raw.sh, &attrs.sections, &segments, &extents, true)?,
-    ];
+    let sctx = StrideCtx {
+        sh: &raw.sh,
+        attrs: &attrs.sections,
+        segments: &segments,
+        extents: &extents,
+    };
+    let strides = [infer_stride(&sctx, false)?, infer_stride(&sctx, true)?];
     let plan = Plan {
         raw: &raw,
         attrs: &attrs.sections,
@@ -244,14 +278,12 @@ fn parse_raw_elf(b: &[u8]) -> Result<RawElf<'_>, String> {
     let entry = u32_at(b, 24, "e_entry")?;
     let sh = read_words::<10>(
         b,
-        u32_at(b, 32, "e_shoff")?,
-        u16_at(b, 48, "e_shnum")?,
+        (u32_at(b, 32, "e_shoff")?, u16_at(b, 48, "e_shnum")?),
         "section header table",
     )?;
     let ph = read_words::<8>(
         b,
-        u32_at(b, 28, "e_phoff")?,
-        u16_at(b, 44, "e_phnum")?,
+        (u32_at(b, 28, "e_phoff")?, u16_at(b, 44, "e_phnum")?),
         "program header table",
     )?;
     check_linked_layout(&sh, &ph)?;
@@ -259,7 +291,14 @@ fn parse_raw_elf(b: &[u8]) -> Result<RawElf<'_>, String> {
         .get(usize::from(u16_at(b, 50, "e_shstrndx")?))
         .filter(|s| s[1] == 3)
         .ok_or_else(|| "DXE missing valid section-name string table".to_string())?;
-    let names = range(b, shstr[4], shstr[5], "section-name string table")?;
+    let names = range(
+        b,
+        Span {
+            off: shstr[4],
+            len: shstr[5],
+        },
+        "section-name string table",
+    )?;
     let (attrs, segments) = scan_sections(b, &sh, names)?;
     Ok(RawElf {
         bytes: b,
@@ -277,12 +316,15 @@ fn check_elf_header(b: &[u8]) -> Result<(), String> {
     if b.get(..7) != Some(b"\x7fELF\x01\x01\x01") {
         return Err("DXE ELF32 little-endian identification mismatch".into());
     }
-    let bad_type = u16_at(b, 16, "e_type")? != 2 || u16_at(b, 18, "e_machine")? != 0x85;
-    let bad_ver = u32_at(b, 20, "e_version")? != 1 || u32_at(b, 36, "e_flags")? != 0;
-    let bad_sizes = u16_at(b, 40, "e_ehsize")? != 52
-        || u16_at(b, 42, "e_phentsize")? != 32
-        || u16_at(b, 46, "e_shentsize")? != 40;
-    if bad_type || bad_ver || bad_sizes {
+    let header_u16 = [
+        u16_at(b, 16, "e_type")?,
+        u16_at(b, 18, "e_machine")?,
+        u16_at(b, 40, "e_ehsize")?,
+        u16_at(b, 42, "e_phentsize")?,
+        u16_at(b, 46, "e_shentsize")?,
+    ];
+    let header_u32 = [u32_at(b, 20, "e_version")?, u32_at(b, 36, "e_flags")?];
+    if header_u16 != [2, 0x85, 52, 32, 40] || header_u32 != [1, 0] {
         return Err("unsupported ELF32 header fields for CCES SHARC DXE".into());
     }
     Ok(())
@@ -309,8 +351,12 @@ fn scan_sections<'a>(
     let mut segments = None;
     for s in sh {
         cstr(names, s[0], "section name")?;
+        let span = Span {
+            off: s[4],
+            len: s[5],
+        };
         if s[1] != 8 {
-            range(b, s[4], s[5], "section payload")?;
+            range(b, span, "section payload")?;
         }
         // SHT_LOPROC..SHT_HIPROC (gABI ch. 4); observed in CCES 2.12.1 builds only (#dxe).
         let slot = match s[1] {
@@ -318,10 +364,7 @@ fn scan_sections<'a>(
             0x7000_0003 => &mut segments,
             _ => continue,
         };
-        if slot
-            .replace(range(b, s[4], s[5], "processor section")?)
-            .is_some()
-        {
+        if slot.replace(range(b, span, "processor section")?).is_some() {
             return Err(format!("duplicate DXE processor section {:#x}", s[1]));
         }
     }
@@ -355,7 +398,7 @@ fn parse_attrs(raw: Option<&[u8]>, sh_len: usize) -> Result<DxeAttrs, String> {
         let body = a
             .get(p + 5..end)
             .ok_or_else(|| "DXE attribute record extends past section".to_string())?;
-        parse_attr_record(a[p], body, sh_len, &mut out)?;
+        parse_attr_record((a[p], body), sh_len, &mut out)?;
         p = end;
     }
     Ok(out)
@@ -363,8 +406,7 @@ fn parse_attrs(raw: Option<&[u8]>, sh_len: usize) -> Result<DxeAttrs, String> {
 
 // TRLC-LINKS: REQ-SIM-002
 fn parse_attr_record(
-    tag: u8,
-    body: &[u8],
+    (tag, body): (u8, &[u8]),
     sh_len: usize,
     out: &mut DxeAttrs,
 ) -> Result<(), String> {
@@ -396,20 +438,23 @@ fn parse_file_attr(body: &[u8], device: &mut Option<Chip>) -> Result<(), String>
 }
 
 // TRLC-LINKS: REQ-SIM-002
+fn section_attr_valid(body: &[u8]) -> bool {
+    if !matches!(body.len(), 8 | 10) {
+        return false;
+    }
+    let header_ok = [body[1], body[2], body[4]] == [0, 0x12, 0x13];
+    let values_ok = matches!(body[3], 1 | 2) && matches!(body[5], 32 | 48);
+    let tail_ok = body[6..] == [0x19, 2] || body[6..] == [0x15, 1, 0x19, 2];
+    header_ok && values_ok && tail_ok
+}
+
+// TRLC-LINKS: REQ-SIM-002
 fn parse_section_attr(
     body: &[u8],
     sh_len: usize,
     sections: &mut BTreeMap<usize, (bool, u8)>,
 ) -> Result<(), String> {
-    let valid_len = matches!(body.len(), 8 | 10);
-    let valid_fields = valid_len
-        && body[1] == 0
-        && body[2] == 0x12
-        && matches!(body[3], 1 | 2)
-        && body[4] == 0x13
-        && matches!(body[5], 32 | 48)
-        && (body[6..] == [0x19, 2] || body[6..] == [0x15, 1, 0x19, 2]);
-    if !valid_fields {
+    if !section_attr_valid(body) {
         return Err("unsupported DXE section-attribute record".into());
     }
     let idx = usize::from(body[0]);
@@ -480,7 +525,11 @@ fn symbol_extents(raw: &RawElf<'_>) -> Result<Vec<u32>, String> {
         if s[9] != 16 || s[5] % 16 != 0 {
             return Err("malformed DXE symbol table entry size".into());
         }
-        for sym in range(raw.bytes, s[4], s[5], "symbol table")?.chunks_exact(16) {
+        let span = Span {
+            off: s[4],
+            len: s[5],
+        };
+        for sym in range(raw.bytes, span, "symbol table")?.chunks_exact(16) {
             update_extent(sym, &raw.sh, &mut extents)?;
         }
     }
@@ -508,17 +557,12 @@ fn update_extent(sym: &[u8], sh: &[[u32; 10]], extents: &mut [u32]) -> Result<()
 }
 
 // TRLC-LINKS: REQ-SIM-002
-fn infer_stride(
-    sh: &[[u32; 10]],
-    attrs: &BTreeMap<usize, (bool, u8)>,
-    segments: &[SegmentRow],
-    extents: &[u32],
-    pm: bool,
-) -> Result<u32, String> {
-    let secs: Vec<(usize, &[u32; 10])> = sh
+fn infer_stride(ctx: &StrideCtx<'_>, pm: bool) -> Result<u32, String> {
+    let secs: Vec<(usize, &[u32; 10])> = ctx
+        .sh
         .iter()
         .enumerate()
-        .filter(|(i, s)| s[2] & 2 != 0 && attrs.get(i).is_some_and(|a| a.0 == pm))
+        .filter(|(i, s)| s[2] & 2 != 0 && ctx.attrs.get(i).is_some_and(|a| a.0 == pm))
         .collect();
     if secs.is_empty() {
         return Ok(0);
@@ -527,7 +571,7 @@ fn infer_stride(
     let valid: Vec<u32> = candidates
         .iter()
         .copied()
-        .filter(|&stride| stride_fits_all(&secs, attrs, segments, extents, (pm, stride)))
+        .filter(|&stride| stride_fits_all(ctx, &secs, (pm, stride)))
         .collect();
     if valid.len() != 1 {
         return Err(format!(
@@ -540,31 +584,46 @@ fn infer_stride(
 
 // TRLC-LINKS: REQ-SIM-002
 fn stride_fits_all(
+    ctx: &StrideCtx<'_>,
     secs: &[(usize, &[u32; 10])],
-    attrs: &BTreeMap<usize, (bool, u8)>,
-    segments: &[SegmentRow],
-    extents: &[u32],
     (pm, stride): (bool, u32),
 ) -> bool {
     let bus = if pm { 1 } else { 2 };
     secs.iter().all(|&(i, s)| {
-        let bits = u32::from(attrs[&i].1);
-        let Some(end) = section_end(s, bits, stride, extents[i]) else {
+        let bits = u32::from(ctx.attrs[&i].1);
+        let Some(end) = section_end(s, (bits, stride), ctx.extents[i]) else {
             return false;
         };
-        let segs = segments
-            .iter()
-            .filter(|g| g.start <= s[3] && end - 1 <= g.end && g.bus == bus && g.bits == bits)
-            .count();
-        let disjoint = secs
-            .iter()
-            .all(|&(j, t)| i == j || t[3] < s[3] || end <= t[3]);
-        segs == 1 && disjoint
+        let seg_ok = count_matching_segments(ctx.segments, (s[3], end), (bus, bits)) == 1;
+        seg_ok && sections_disjoint(secs, i, (s[3], end))
     })
 }
 
 // TRLC-LINKS: REQ-SIM-002
-fn section_end(s: &[u32; 10], bits: u32, stride: u32, extent: u32) -> Option<u32> {
+fn count_matching_segments(
+    segments: &[SegmentRow],
+    (start, end): (u32, u32),
+    (bus, bits): (u32, u32),
+) -> usize {
+    let Some(last) = end.checked_sub(1) else {
+        return 0;
+    };
+    segments
+        .iter()
+        .filter(|g| g.bus == bus && g.bits == bits)
+        .filter(|g| g.start <= start && last <= g.end)
+        .count()
+}
+
+// TRLC-LINKS: REQ-SIM-002
+fn sections_disjoint(secs: &[(usize, &[u32; 10])], idx: usize, (start, end): (u32, u32)) -> bool {
+    secs.iter()
+        .filter(|&&(j, _)| j != idx)
+        .all(|&(_, t)| t[3] < start || end <= t[3])
+}
+
+// TRLC-LINKS: REQ-SIM-002
+fn section_end(s: &[u32; 10], (bits, stride): (u32, u32), extent: u32) -> Option<u32> {
     if stride * 8 < bits || !s[5].is_multiple_of(stride) {
         return None;
     }
@@ -579,7 +638,7 @@ fn build_sections(plan: &Plan<'_>, out: &mut Vec<Section>) -> Result<(), String>
         let mut sec = Section::new(name, Width::W8, SecFlags::default());
         sec.addr = s[3];
         if s[2] & 2 != 0 {
-            populate_alloc_section(plan, i, s, &mut sec)?;
+            populate_alloc_section(plan, (i, s), &mut sec)?;
         }
         out.push(sec);
     }
@@ -587,12 +646,19 @@ fn build_sections(plan: &Plan<'_>, out: &mut Vec<Section>) -> Result<(), String>
 }
 
 // TRLC-LINKS: REQ-SIM-002
-fn populate_alloc_section(
+fn alloc_bus_width_ok(s: &[u32; 10], (pm, bits, stride): (bool, u8, u32)) -> bool {
+    let stride_ok = stride != 0 && s[5].is_multiple_of(stride);
+    let dm_ok = pm || bits == 32;
+    let exec_ok = s[2] & 4 == 0 || (pm && bits == 48);
+    stride_ok && dm_ok && exec_ok
+}
+
+// TRLC-LINKS: REQ-SIM-002
+fn resolve_alloc_geom(
     plan: &Plan<'_>,
     idx: usize,
     s: &[u32; 10],
-    sec: &mut Section,
-) -> Result<(), String> {
+) -> Result<(SecGeom, u32), String> {
     if !matches!(s[1], 1 | 8) || s[2] & !7 != 0 || s[9] != 1 {
         return Err(format!("unsupported allocated DXE section {idx} header"));
     }
@@ -601,84 +667,79 @@ fn populate_alloc_section(
         .get(&idx)
         .ok_or_else(|| format!("DXE allocated section {idx} lacks build attributes"))?;
     let stride = plan.strides[usize::from(pm)];
-    let bad_width = stride == 0 || !s[5].is_multiple_of(stride) || (!pm && bits != 32);
-    if bad_width || (s[2] & 4 != 0 && (!pm || bits != 48)) {
+    if !alloc_bus_width_ok(s, (pm, bits, stride)) {
         return Err(format!(
             "unsupported bus/width combination in DXE section {idx}"
         ));
     }
-    let words = s[5] / stride;
-    check_section_placement(plan, s, (pm, bits, words))?;
+    let geom = SecGeom {
+        pm,
+        bits,
+        words: s[5] / stride,
+    };
+    Ok((geom, stride))
+}
+
+// TRLC-LINKS: REQ-SIM-002
+fn populate_alloc_section(
+    plan: &Plan<'_>,
+    (idx, s): (usize, &[u32; 10]),
+    sec: &mut Section,
+) -> Result<(), String> {
+    let (geom, stride) = resolve_alloc_geom(plan, idx, s)?;
+    check_section_placement(plan, s, geom)?;
     let no_init = plan.options.no_init.contains(&idx);
-    let zero_fill = plan.options.zero_fill.contains(&idx);
-    if s[1] == 8 && !no_init && !zero_fill {
+    if s[1] == 8 && !no_init && !plan.options.zero_fill.contains(&idx) {
         return Err(format!(
             "DXE NOBITS section {idx}: zero-fill versus NO_INIT is ambiguous; declare a known reservation explicitly"
         ));
     }
-    sec.width = if bits == 48 { Width::W48 } else { Width::W32 };
-    sec.size = words;
+    sec.width = if geom.bits == 48 {
+        Width::W48
+    } else {
+        Width::W32
+    };
+    sec.size = geom.words;
     sec.flags = SecFlags {
         alloc: !no_init,
-        pm,
+        pm: geom.pm,
         exec: s[2] & 4 != 0,
         write: s[2] & 1 != 0,
         nobits: s[1] == 8,
     };
     if s[1] == 1 {
-        sec.data = unpack_be_words(
-            range(plan.raw.bytes, s[4], s[5], "section payload")?,
-            stride,
-            bits,
-        );
+        let span = Span {
+            off: s[4],
+            len: s[5],
+        };
+        let payload = range(plan.raw.bytes, span, "section payload")?;
+        sec.data = unpack_be_words(payload, stride, geom.bits);
     }
     Ok(())
 }
 
 // TRLC-LINKS: REQ-SIM-002
-fn check_section_placement(
-    plan: &Plan<'_>,
-    s: &[u32; 10],
-    (pm, bits, words): (bool, u8, u32),
-) -> Result<(), String> {
+fn check_section_placement(plan: &Plan<'_>, s: &[u32; 10], geom: SecGeom) -> Result<(), String> {
     let end = s[3]
-        .checked_add(words)
+        .checked_add(geom.words)
         .ok_or_else(|| "DXE section end address overflow".to_string())?;
-    let bus = if pm { 1 } else { 2 };
-    let seg_count = plan
-        .segments
-        .iter()
-        .filter(|g| {
-            g.start <= s[3]
-                && end.checked_sub(1).is_some_and(|last| last <= g.end)
-                && g.bus == bus
-                && g.bits == u32::from(bits)
-        })
-        .count();
-    if words == 0 || seg_count != 1 {
+    let bus = if geom.pm { 1 } else { 2 };
+    let segs = count_matching_segments(plan.segments, (s[3], end), (bus, u32::from(geom.bits)));
+    if geom.words == 0 || segs != 1 {
         return Err("DXE section does not match a unique segmentInfo entry".into());
     }
-    let filesz = if s[1] == 8 { 0 } else { s[5] };
-    let pflags = 4 | ((s[2] & 1) << 1) | ((s[2] & 4) >> 2);
-    let load_count = plan
-        .raw
-        .ph
-        .iter()
-        .filter(|p| {
-            p[0] == 1
-                && p[1] == s[4]
-                && p[2] == s[3]
-                && p[3] == s[3]
-                && p[4] == filesz
-                && p[5] == s[5]
-                && p[6] == pflags
-                && p[7] == s[8]
-        })
-        .count();
-    if load_count != 1 {
+    if count_matching_loads(&plan.raw.ph, s) != 1 {
         return Err("DXE allocated section lacks a matching PT_LOAD header".into());
     }
     Ok(())
+}
+
+// TRLC-LINKS: REQ-SIM-002
+fn count_matching_loads(ph: &[[u32; 8]], s: &[u32; 10]) -> usize {
+    let filesz = if s[1] == 8 { 0 } else { s[5] };
+    let pflags = 4 | ((s[2] & 1) << 1) | ((s[2] & 4) >> 2);
+    let want = [1, s[4], s[3], s[3], filesz, s[5], pflags, s[8]];
+    ph.iter().filter(|&&p| p == want).count()
 }
 
 // TRLC-LINKS: REQ-SIM-002
@@ -704,8 +765,16 @@ fn build_symbols(raw: &RawElf<'_>, out: &mut Vec<Symbol>) -> Result<(), String> 
             .get(s[6] as usize)
             .filter(|t| t[1] == 3)
             .ok_or_else(|| "DXE symbol table lacks a valid string table".to_string())?;
-        let strings = range(raw.bytes, str_sh[4], str_sh[5], "symbol string table")?;
-        for sym in range(raw.bytes, s[4], s[5], "symbol table")?.chunks_exact(16) {
+        let str_span = Span {
+            off: str_sh[4],
+            len: str_sh[5],
+        };
+        let strings = range(raw.bytes, str_span, "symbol string table")?;
+        let sym_span = Span {
+            off: s[4],
+            len: s[5],
+        };
+        for sym in range(raw.bytes, sym_span, "symbol table")?.chunks_exact(16) {
             out.push(decode_symbol(sym, strings, raw.sh.len())?);
         }
     }
@@ -713,28 +782,43 @@ fn build_symbols(raw: &RawElf<'_>, out: &mut Vec<Symbol>) -> Result<(), String> 
 }
 
 // TRLC-LINKS: REQ-SIM-002
+fn sym_section(index: u16, sh_len: usize) -> Result<SymSection, String> {
+    match index {
+        0 => Ok(SymSection::Undef),
+        0xfff1 => Ok(SymSection::Abs),
+        n if usize::from(n) < sh_len => Ok(SymSection::Sec(usize::from(n))),
+        _ => Err(format!("DXE symbol references unknown section {index}")),
+    }
+}
+
+// TRLC-LINKS: REQ-SIM-002
+fn sym_kind(low: u8) -> Result<SymKind, String> {
+    match low {
+        0 => Ok(SymKind::NoType),
+        1 => Ok(SymKind::Object),
+        2 => Ok(SymKind::Func),
+        3 => Ok(SymKind::Section),
+        4 => Ok(SymKind::File),
+        t => Err(format!("unsupported DXE symbol type {t}")),
+    }
+}
+
+// TRLC-LINKS: REQ-SIM-002
+fn sym_bind(high: u8) -> Result<Bind, String> {
+    match high {
+        0 => Ok(Bind::Local),
+        1 => Ok(Bind::Global),
+        2 => Ok(Bind::Weak),
+        b => Err(format!("unsupported DXE symbol binding {b}")),
+    }
+}
+
+// TRLC-LINKS: REQ-SIM-002
 fn decode_symbol(sym: &[u8], strings: &[u8], sh_len: usize) -> Result<Symbol, String> {
     let index = u16::from_le_bytes(sym[14..16].try_into().unwrap());
-    let section = match index {
-        0 => SymSection::Undef,
-        0xfff1 => SymSection::Abs,
-        n if usize::from(n) < sh_len => SymSection::Sec(usize::from(n)),
-        _ => return Err(format!("DXE symbol references unknown section {index}")),
-    };
-    let kind = match sym[12] & 15 {
-        0 => SymKind::NoType,
-        1 => SymKind::Object,
-        2 => SymKind::Func,
-        3 => SymKind::Section,
-        4 => SymKind::File,
-        t => return Err(format!("unsupported DXE symbol type {t}")),
-    };
-    let bind = match sym[12] >> 4 {
-        0 => Bind::Local,
-        1 => Bind::Global,
-        2 => Bind::Weak,
-        b => return Err(format!("unsupported DXE symbol binding {b}")),
-    };
+    let section = sym_section(index, sh_len)?;
+    let kind = sym_kind(sym[12] & 15)?;
+    let bind = sym_bind(sym[12] >> 4)?;
     let w = |p: usize| u32::from_le_bytes(sym[p..p + 4].try_into().unwrap());
     Ok(Symbol {
         name: cstr(strings, w(0), "symbol name")?.into(),
@@ -747,17 +831,26 @@ fn decode_symbol(sym: &[u8], strings: &[u8], sh_len: usize) -> Result<Symbol, St
 }
 
 // TRLC-LINKS: REQ-SIM-002
+fn section_contains_entry(s: &Section, entry: u32) -> bool {
+    if !(s.flags.alloc && s.flags.exec) {
+        return false;
+    }
+    let Some(end) = s.addr.checked_add(s.size) else {
+        return false;
+    };
+    s.addr <= entry && entry < end
+}
+
+// TRLC-LINKS: REQ-SIM-002
 fn check_entry_executable(o: &Object) -> Result<(), String> {
     if o.entry == 0 {
         return Ok(());
     }
-    let ok = o.sections.iter().any(|s| {
-        s.flags.alloc
-            && s.flags.exec
-            && s.addr <= o.entry
-            && s.addr.checked_add(s.size).is_some_and(|end| o.entry < end)
-    });
-    if !ok {
+    if !o
+        .sections
+        .iter()
+        .any(|s| section_contains_entry(s, o.entry))
+    {
         return Err("DXE entry is not in executable memory".into());
     }
     Ok(())

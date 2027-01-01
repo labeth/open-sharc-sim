@@ -10,7 +10,7 @@ use sharc::{NullBus, Sharc, Stop, Ureg};
 use sharc_isa::compute::AluOp;
 use sharc_isa::{Addr, Cond, FormId, Kind, Move, MoveReg, Op};
 
-fn store_t3(c: Cond, x: Xfer, reg: Ureg, addr: Addr) -> u64 {
+fn store_t3(c: Cond, x: Xfer, (reg, addr): (Ureg, Addr)) -> u64 {
     mem3((c, Op::None), x, (reg, addr))
 }
 
@@ -25,7 +25,7 @@ fn store_t4a(x: Xfer, reg: Ureg, addr: Addr) -> u64 {
     insn(FormId::T4a, (T, Op::None), ([Some(mv), None], Kind::Plain))
 }
 
-fn store_t15(x: Xfer, reg: Ureg, i: u8, disp: i32) -> u64 {
+fn store_t15(x: Xfer, reg: Ureg, (i, disp): (u8, i32)) -> u64 {
     let mv = Move {
         pm: x.pm,
         write: x.write,
@@ -48,9 +48,9 @@ fn run_both_tiers(prog: &[u64], init: impl Fn(&mut Sharc)) -> [Sharc; 2] {
     out.try_into().unwrap()
 }
 
-fn assert_dm32_slice(s: &Sharc, base: u32, want: &[u32], ctx: &str) {
+fn assert_dm32_slice(s: &Sharc, (base, want): (u32, &[u32]), ctx: &str) {
     let got: Vec<Option<u32>> = (0..want.len())
-        .map(|k| s.read_dm32(base + k as u32))
+        .map(|k| s.read_dm32(base + u32::try_from(k).unwrap()))
         .collect();
     let exp: Vec<Option<u32>> = want.iter().copied().map(Some).collect();
     assert_eq!(got, exp, "{ctx}");
@@ -76,13 +76,13 @@ fn simd_dag_store_all_classes_exact_and_fast() {
         li(Ureg::TPERIOD, 0x9999),
         li(Ureg::MODE1, M1::PEYEN),
         nop(),
-        store_t3(T, DM_WRITE, Ureg::i(12), post(4, 4)),
-        store_t3(T, DM_WRITE, Ureg::m(14), post(4, 4)),
-        store_t3(T, DM_WRITE, Ureg::l(12), post(4, 4)),
-        store_t3(T, DM_WRITE, Ureg::b(13), post(4, 4)),
-        store_t3(T, DM_WRITE, Ureg::r(0), post(4, 4)),
-        store_t3(T, DM_WRITE, Ureg::USTAT1, post(4, 4)),
-        store_t3(T, DM_WRITE, Ureg::TPERIOD, post(4, 4)),
+        store_t3(T, DM_WRITE, (Ureg::i(12), post(4, 4))),
+        store_t3(T, DM_WRITE, (Ureg::m(14), post(4, 4))),
+        store_t3(T, DM_WRITE, (Ureg::l(12), post(4, 4))),
+        store_t3(T, DM_WRITE, (Ureg::b(13), post(4, 4))),
+        store_t3(T, DM_WRITE, (Ureg::r(0), post(4, 4))),
+        store_t3(T, DM_WRITE, (Ureg::USTAT1, post(4, 4))),
+        store_t3(T, DM_WRITE, (Ureg::TPERIOD, post(4, 4))),
         idle(),
     ];
     let want = [
@@ -92,49 +92,38 @@ fn simd_dag_store_all_classes_exact_and_fast() {
     let [exact, fast] = run_both_tiers(&prog, |s| {
         s.side.mem.write(DATA + 13, Width::W32, 0xDEAD).unwrap();
     });
-    assert_dm32_slice(&exact, DATA, &want, "exact");
-    assert_dm32_slice(&fast, DATA, &want, "fast");
+    assert_dm32_slice(&exact, (DATA, &want), "exact");
+    assert_dm32_slice(&fast, (DATA, &want), "fast");
     assert!(fast.stats.block > 0, "fast tier should run XMove directly");
 }
 
 // TRLC-LINKS: REQ-SIM-002
-/// Every addressing mode encodable for DAG stores (Post, Pre, Abs, 32-bit PreImm) on DM and
-/// PM buses, plus self-store pre-modify value and 6-bit PostImm/PreImm for data registers,
-/// in both exact and fast tiers.
+/// Every addressing mode encodable for DAG stores (Post, Pre, Abs, 32-bit PreImm) on the
+/// DM bus, plus self-store pre-modify value and 6-bit PostImm/PreImm for data registers.
 #[test]
-fn simd_dag_store_every_addressing_mode_and_bus() {
+fn simd_dag_store_every_dm_addressing_mode() {
     let prog = [
         li(Ureg::i(4), DATA),
         li(Ureg::m(4), 2),
         li(Ureg::i(12), DATA + 0x20),
-        li(Ureg::m(12), 2),
         li(Ureg::m(14), 0xA1),
         li(Ureg::l(12), 0xA2),
         li(Ureg::b(13), 0xA3),
-        li(Ureg::m(6), 0xB1),
-        li(Ureg::l(4), 0xB2),
         li(Ureg::r(0), 0xC1),
         li(Ureg::s(0), 0xC2),
         li(Ureg::MODE1, M1::PEYEN),
         nop(),
-        // DM: Post (T3a), Pre (T3a), 32-bit PreImm (T15a), Abs (T14a), self-store (T3a),
-        // and 6-bit PostImm/PreImm (T4a) for data registers
-        store_t3(T, DM_WRITE, Ureg::i(12), post(4, 4)), // DATA+0..1 = DATA+0x20; I4->DATA+2
-        store_t3(T, DM_WRITE, Ureg::m(14), pre(4, 4)),  // DATA+4..5 = 0xA1
-        store_t15(DM_WRITE, Ureg::l(12), 4, 0),         // DATA+2..3 = 0xA2
-        store_t15(DM_WRITE, Ureg::b(13), 4, 4),         // DATA+6..7 = 0xA3
-        abs_move(DM_WRITE, Ureg::i(12), DATA + 8),      // DATA+8..9 = DATA+0x20
-        store_t3(T, DM_WRITE, Ureg::i(4), post(4, 4)),  // DATA+2..3 = DATA+2; I4->DATA+4
-        store_t4a(DM_WRITE, Ureg::r(0), Addr::PostImm { i: 4, imm: 6 }), // DATA+4..5 = C1,C2; I4->DATA+10
-        store_t4a(DM_WRITE, Ureg::r(0), Addr::PreImm { i: 4, imm: 0 }),  // DATA+10..11 = C1,C2
-        // PM: Post (T3a), Pre (T3a), 32-bit PreImm (T15a), Abs (T14a)
-        store_t3(T, PM_WRITE, Ureg::i(4), post(12, 12)), // +0x20..+0x21 = DATA+10; I12->+0x22
-        store_t3(T, PM_WRITE, Ureg::m(6), pre(12, 12)),  // +0x24..+0x25 = 0xB1
-        store_t15(PM_WRITE, Ureg::l(4), 12, 0),          // +0x22..+0x23 = 0xB2
-        abs_move(PM_WRITE, Ureg::i(4), DATA + 0x26),     // +0x26..+0x27 = DATA+10
+        store_t3(T, DM_WRITE, (Ureg::i(12), post(4, 4))),
+        store_t3(T, DM_WRITE, (Ureg::m(14), pre(4, 4))),
+        store_t15(DM_WRITE, Ureg::l(12), (4, 0)),
+        store_t15(DM_WRITE, Ureg::b(13), (4, 4)),
+        abs_move(DM_WRITE, Ureg::i(12), DATA + 8),
+        store_t3(T, DM_WRITE, (Ureg::i(4), post(4, 4))),
+        store_t4a(DM_WRITE, Ureg::r(0), Addr::PostImm { i: 4, imm: 6 }),
+        store_t4a(DM_WRITE, Ureg::r(0), Addr::PreImm { i: 4, imm: 0 }),
         idle(),
     ];
-    let dm_want = [
+    let want = [
         DATA + 0x20,
         DATA + 0x20,
         DATA + 2,
@@ -148,7 +137,32 @@ fn simd_dag_store_every_addressing_mode_and_bus() {
         0xC1,
         0xC2,
     ];
-    let pm_want = [
+    let [exact, fast] = run_both_tiers(&prog, |_| {});
+    assert_dm32_slice(&exact, (DATA, &want), "dm exact");
+    assert_dm32_slice(&fast, (DATA, &want), "dm fast");
+}
+
+// TRLC-LINKS: REQ-SIM-002
+/// Every addressing mode encodable for DAG stores (Post, Pre, Abs, 32-bit PreImm) on the
+/// PM bus, in both exact and fast tiers.
+#[test]
+fn simd_dag_store_every_pm_addressing_mode() {
+    let base = DATA + 0x20;
+    let prog = [
+        li(Ureg::i(4), DATA + 10),
+        li(Ureg::i(12), base),
+        li(Ureg::m(12), 2),
+        li(Ureg::m(6), 0xB1),
+        li(Ureg::l(4), 0xB2),
+        li(Ureg::MODE1, M1::PEYEN),
+        nop(),
+        store_t3(T, PM_WRITE, (Ureg::i(4), post(12, 12))),
+        store_t3(T, PM_WRITE, (Ureg::m(6), pre(12, 12))),
+        store_t15(PM_WRITE, Ureg::l(4), (12, 0)),
+        abs_move(PM_WRITE, Ureg::i(4), base + 6),
+        idle(),
+    ];
+    let want = [
         DATA + 10,
         DATA + 10,
         0xB2,
@@ -159,10 +173,8 @@ fn simd_dag_store_every_addressing_mode_and_bus() {
         DATA + 10,
     ];
     let [exact, fast] = run_both_tiers(&prog, |_| {});
-    assert_dm32_slice(&exact, DATA, &dm_want, "dm exact");
-    assert_dm32_slice(&fast, DATA, &dm_want, "dm fast");
-    assert_dm32_slice(&exact, DATA + 0x20, &pm_want, "pm exact");
-    assert_dm32_slice(&fast, DATA + 0x20, &pm_want, "pm fast");
+    assert_dm32_slice(&exact, (base, &want), "pm exact");
+    assert_dm32_slice(&fast, (base, &want), "pm fast");
 }
 
 // TRLC-LINKS: REQ-SIM-002
@@ -186,20 +198,38 @@ fn simd_dag_store_both_processing_elements() {
             li(Ureg::MODE1, M1::PEYEN),
             nop(),
             comp(alu(AluOp::Pass, [1, 0, 0])), // sets AZ per PE
-            store_t3(Cond(0), DM_WRITE, Ureg::i(12), post(4, 4)), // IF EQ
+            store_t3(Cond(0), DM_WRITE, (Ureg::i(12), post(4, 4))), // IF EQ
             idle(),
         ];
         let [exact, fast] = run_both_tiers(&prog, |s| {
             s.side.mem.write(DATA, Width::W32, 0xCAFE).unwrap();
             s.side.mem.write(DATA + 1, Width::W32, 0xBEEF).unwrap();
         });
-        assert_dm32_slice(&exact, DATA, &want, "pe exact");
-        assert_dm32_slice(&fast, DATA, &want, "pe fast");
+        assert_dm32_slice(&exact, (DATA, &want), "pe exact");
+        assert_dm32_slice(&fast, (DATA, &want), "pe fast");
         assert_eq!(
             (exact.core.dag.i[4], fast.core.dag.i[4]),
             (want_i4, want_i4)
         );
     }
+}
+
+fn check_lw_imdw_px(tag: &str, s: &Sharc) {
+    assert_dm32_slice(s, (DATA, &[0x1122_3344, 0x5566_7788, 0xDEAD]), tag);
+    assert_dm32_slice(s, (0xB_2000, &[0x1122_3344, 0x5566_7788, 0xDEAD]), tag);
+    assert_dm32_slice(s, (0xC_0020, &[0x1122_3344, 0x1122_3344]), tag);
+    assert_eq!(
+        (
+            s.side.mem.read(0xC_0011, Width::W48),
+            s.side.mem.read(0xC_0030, Width::W48),
+            s.side.mem.read(0xC_0031, Width::W48),
+        ),
+        (
+            Ok(0x5555_5555_5555),
+            Ok(0x1234_5678_9ABC),
+            Ok(0x6666_6666_6666)
+        )
+    );
 }
 
 // TRLC-LINKS: REQ-SIM-002
@@ -221,11 +251,8 @@ fn simd_dag_store_long_word_imdw_and_px() {
         li(Ureg::s(0), 0x1234_5678),
         li(Ureg::MODE1, M1::PEYEN),
         nop(),
-        // Forced LW in NW space: stores I13:I12 into DATA..=DATA+1, leaves DATA+2..3 alone.
-        store_t3(T, lw_write, Ureg::i(12), post(4, 4)),
-        // Native LW space (Block 1 LW 0x5_9000 -> NW 0xB_2000..1): stores I13:I12, no PEy.
+        store_t3(T, lw_write, (Ureg::i(12), post(4, 4))),
         abs_move(DM_WRITE, Ureg::i(12), 0x5_9000),
-        // Enable IMDW2 on Block 2 (0xC_0000): R0 is 48-bit explicit-only, I12 is 32-bit SIMD.
         li(Ureg::r(1), SC::IMDW0 << 2),
         abs_move(DM_WRITE, Ureg::r(1), 0x3_0024),
         nop(),
@@ -247,24 +274,17 @@ fn simd_dag_store_long_word_imdw_and_px() {
             .write(0xC_0031, Width::W48, 0x6666_6666_6666)
             .unwrap();
     });
-    for (tag, s) in [("exact", &exact), ("fast", &fast)] {
-        assert_dm32_slice(s, DATA, &[0x1122_3344, 0x5566_7788, 0xDEAD], tag);
-        assert_dm32_slice(s, 0xB_2000, &[0x1122_3344, 0x5566_7788, 0xDEAD], tag);
-        assert_eq!(s.side.mem.read(0xC_0011, Width::W48), Ok(0x5555_5555_5555));
-        assert_dm32_slice(s, 0xC_0020, &[0x1122_3344, 0x1122_3344], tag);
-        assert_eq!(s.side.mem.read(0xC_0030, Width::W48), Ok(0x1234_5678_9ABC));
-        assert_eq!(s.side.mem.read(0xC_0031, Width::W48), Ok(0x6666_6666_6666));
-    }
+    check_lw_imdw_px("exact", &exact);
+    check_lw_imdw_px("fast", &fast);
 }
 
 // TRLC-LINKS: REQ-SIM-002
-/// SIMD DAG stores across all four internal memory blocks (0..=3), block boundary fault,
-/// short-word space (step 2), and external memory, in exact and fast tiers.
+/// SIMD DAG stores across all four internal memory blocks (0..=3), short-word space (step 2),
+/// and external memory, in exact and fast tiers.
 #[test]
 fn simd_dag_store_each_memory_block_sw_and_ext() {
     let blocks = [0x9_2100u32, 0xB_2100, 0xC_0100, 0xE_0100];
-    let sw = 0x18_0400u32; // Block 2 SW
-    let ext = 0x20_0000u32;
+    let (sw, ext) = (0x18_0400u32, 0x20_0000u32);
     let prog = [
         li(Ureg::i(12), 0x1234_5678),
         li(Ureg::MODE1, M1::PEYEN),
@@ -283,25 +303,36 @@ fn simd_dag_store_each_memory_block_sw_and_ext() {
     });
     for (tag, s) in [("exact", &mut exact), ("fast", &mut fast)] {
         for &b in &blocks {
-            assert_dm32_slice(s, b, &[0x1234_5678, 0x1234_5678], tag);
+            assert_dm32_slice(s, (b, &[0x1234_5678, 0x1234_5678]), tag);
         }
-        assert_eq!(s.side.mem.read(sw, Width::W16), Ok(0x5678));
-        assert_eq!(s.side.mem.read(sw + 1, Width::W16), Ok(0xBEEF));
-        assert_eq!(s.side.mem.read(sw + 2, Width::W16), Ok(0x5678));
+        assert_eq!(
+            (
+                s.side.mem.read(sw, Width::W16),
+                s.side.mem.read(sw + 1, Width::W16),
+                s.side.mem.read(sw + 2, Width::W16),
+            ),
+            (Ok(0x5678), Ok(0xBEEF), Ok(0x5678))
+        );
         let e = s.side.ext.as_mut().unwrap();
         assert_eq!(
             (e.read(ext, Width::W32), e.read(ext + 1, Width::W32)),
             (Some(0x1234_5678), Some(0x1234_5678))
         );
     }
-    // Block boundary: last NW of Block 2 (0xC_FFFF) faults on PEy's 0xD_0000 in both tiers.
+}
+
+// TRLC-LINKS: REQ-SIM-002
+/// Block boundary: SIMD DAG store at the last NW word of Block 2 (0xC_FFFF) faults on PEy's
+/// implicit write to 0xD_0000 in both exact and fast tiers.
+#[test]
+fn simd_dag_store_block_boundary_faults_in_both_tiers() {
     let edge = [
         li(Ureg::i(4), 0xC_FFFF),
         li(Ureg::m(4), 0),
         li(Ureg::i(12), 0x42),
         li(Ureg::MODE1, M1::PEYEN),
         nop(),
-        store_t3(T, DM_WRITE, Ureg::i(12), post(4, 4)),
+        store_t3(T, DM_WRITE, (Ureg::i(12), post(4, 4))),
         idle(),
     ];
     for slow in [true, false] {
@@ -325,7 +356,7 @@ fn simd_dag_store_sharc_plus_word_byte_and_imdw() {
         li(Ureg::MODE1, M1::PEYEN),
         nop(),
         abs_move(DM_WRITE, Ureg::i(12), 0xB_2100), // Block 1 NW (word space)
-        abs_move(DM_WRITE, Ureg::i(12), 0x2C_8400), // Block 1 byte space (NW 0xB_2100 * 4 = 0x2C8400)
+        abs_move(DM_WRITE, Ureg::i(12), 0x2C_8400), // Block 1 byte space
         abs_move(DM_WRITE, Ureg::i(12), 0x2C_8410), // next 4-byte-aligned pair
         li(Ureg::r(1), SC::IMDW0 << 2),
         abs_move(DM_WRITE, Ureg::r(1), 0x3_0024), // CMMR_SYSCTL.IMDWBLK2
@@ -339,9 +370,9 @@ fn simd_dag_store_sharc_plus_word_byte_and_imdw() {
     s.core.pc = 0x9_0000;
     s.side.mem.write(0xC_0101, Width::W32, 0xDEAD).unwrap();
     let _ = s.run(&mut NullBus, 1000, None);
-    assert_dm32_slice(&s, 0xB_2100, &[0x1357_2468, 0x1357_2468], "plus nw");
-    assert_dm32_slice(&s, 0xB_2104, &[0x1357_2468, 0x1357_2468], "plus byte");
-    assert_dm32_slice(&s, 0xC_0100, &[0x1357_2468, 0xDEAD], "plus imdw");
+    assert_dm32_slice(&s, (0xB_2100, &[0x1357_2468, 0x1357_2468]), "plus nw");
+    assert_dm32_slice(&s, (0xB_2104, &[0x1357_2468, 0x1357_2468]), "plus byte");
+    assert_dm32_slice(&s, (0xC_0100, &[0x1357_2468, 0xDEAD]), "plus imdw");
 }
 
 // TRLC-LINKS: REQ-SIM-002
@@ -375,19 +406,12 @@ fn self_rewriting_loop_lengths_exact_and_fast() {
 /// Block 2 must trigger `Prefetch::LoopStore` identically in exact, fast, and JIT tiers.
 #[test]
 fn self_rewriting_loop_32bit_alias_exact_fast_jit() {
-    // Block 2 PM48 0xC_0010 spans shorts 0x30..0x33; NW32 0xC_0018 spans shorts 0x30..0x32
-    // (low 32 bits of the 48-bit instruction at 0xC_0010).
-    let base = 0xC_000D;
-    let end = 0xC_0010;
-    let alias_nw = 0xC_0018;
-    // Pass 1 writes 0xDEAD_BEEF to alias_nw (corrupting the low 32 bits of `end`!) and steps
-    // I4 by 4 (past `idle()` at shorts 0x33..0x36); passes 2 and 3 execute the already-fetched
-    // store from `Prefetch::LoopStore`, writing alias_nw+4 and alias_nw+8 (I4 == alias_nw+12).
+    let (base, end, alias_nw) = (0xC_000D, 0xC_0010, 0xC_0018);
     let prog = [
         li(Ureg::i(4), alias_nw),
         li(Ureg::m(4), 4),
         do_lce(3, 1),
-        store_t3(T, DM_WRITE, Ureg::r(0), post(4, 4)),
+        store_t3(T, DM_WRITE, (Ureg::r(0), post(4, 4))),
         idle(),
     ];
     let mut ref_res = None;
@@ -400,10 +424,15 @@ fn self_rewriting_loop_32bit_alias_exact_fast_jit() {
         s.core.pc = base;
         s.core.pe[0].r[0] = 0xDEAD_BEEFu64 << 8;
         let stop = s.run(&mut NullBus, 200, None);
-        assert_eq!(stop.reason, Stop::Idle, "slow={slow} jit={jit}");
-        assert_eq!(s.core.dag.i[4], alias_nw + 12, "slow={slow} jit={jit}");
-        assert_eq!(s.read_dm32(alias_nw + 4), Some(0xDEAD_BEEF));
-        assert_eq!(s.read_dm32(alias_nw + 8), Some(0xDEAD_BEEF));
+        assert_eq!(
+            (stop.reason, s.core.dag.i[4]),
+            (Stop::Idle, alias_nw + 12),
+            "slow={slow} jit={jit}"
+        );
+        assert_eq!(
+            (s.read_dm32(alias_nw + 4), s.read_dm32(alias_nw + 8)),
+            (Some(0xDEAD_BEEF), Some(0xDEAD_BEEF))
+        );
         let snap = (stop.cycles, s.core.insns, s.side.mem.read48(end));
         if let Some(exp) = ref_res {
             assert_eq!(snap, exp, "slow={slow} jit={jit}");
@@ -421,7 +450,6 @@ fn self_rewriting_loop_32bit_alias_exact_fast_jit() {
 #[test]
 fn final_init_loop_patches_reset_vector_exact_and_fast() {
     let rsti = 0x8_C004;
-    // Low byte is 0 so 40-bit R9 holds the entire 48-bit instruction (`store48(D40) = d << 8`).
     let patch = li(Ureg::r(5), 0x4200);
     assert_eq!(patch & 0xFF, 0);
     let setup = [
@@ -435,11 +463,7 @@ fn final_init_loop_patches_reset_vector_exact_and_fast() {
         nop(),
         jump(T, JUMP, rsti - 1),
     ];
-    let loop_code = [
-        do_until(Cond(0), 1), // DO (PC, 1) UNTIL EQ
-        0x3973_2D80_2000,     // R0 = R0 - R0, DM(I4, M5) = R9, PM(I12, M13) = R11
-        jump(T, JUMP, rsti),  // jump back to execute patched instruction at rsti
-    ];
+    let loop_code = [do_until(Cond(0), 1), 0x3973_2D80_2000, jump(T, JUMP, rsti)];
     for slow in [true, false] {
         let mut s = machine(&setup);
         s.slow_only = slow;
@@ -447,17 +471,22 @@ fn final_init_loop_patches_reset_vector_exact_and_fast() {
         s.load_pm48(rsti - 1, &loop_code).unwrap();
         s.breakpoints.insert(rsti + 1);
         let first = s.run(&mut NullBus, 500, None);
-        assert_eq!(first.reason, Stop::Breakpoint(rsti + 1), "slow={slow}");
         assert_eq!(
-            fx(&s, 5),
-            0,
-            "patched insn must not run during loop: slow={slow}"
+            (
+                first.reason,
+                fx(&s, 5),
+                s.core.sysctl,
+                s.side.mem.read48(rsti)
+            ),
+            (Stop::Breakpoint(rsti + 1), 0, SC::IIVT, Ok(patch)),
+            "slow={slow}"
         );
-        assert_eq!(s.core.sysctl, SC::IIVT);
-        assert_eq!(s.side.mem.read48(rsti), Ok(patch));
         let second = s.run(&mut NullBus, 500, None);
-        assert_eq!(second.reason, Stop::Breakpoint(rsti + 1), "slow={slow}");
-        assert_eq!(fx(&s, 5), 0x4200, "slow={slow}");
+        assert_eq!(
+            (second.reason, fx(&s, 5)),
+            (Stop::Breakpoint(rsti + 1), 0x4200),
+            "slow={slow}"
+        );
     }
 }
 
@@ -476,16 +505,16 @@ fn simd_dag_store_circular_and_bitrev() {
         li(Ureg::m(0), 0),
         li(Ureg::MODE1, M1::PEYEN | M1::CBUFEN | M1::BR0),
         nop(),
-        store_t3(T, DM_WRITE, Ureg::i(12), post(4, 4)), // writes DATA+2..3, wraps I4 -> DATA
-        store_t3(T, DM_WRITE, Ureg::i(12), post(0, 0)), // writes 0xC_0100..1 via BR0
+        store_t3(T, DM_WRITE, (Ureg::i(12), post(4, 4))),
+        store_t3(T, DM_WRITE, (Ureg::i(12), post(0, 0))),
         idle(),
     ];
     let [exact, fast] = run_both_tiers(&prog, |_| {});
-    assert_dm32_slice(&exact, DATA + 2, &[0x4242, 0x4242], "circ exact");
-    assert_dm32_slice(&fast, DATA + 2, &[0x4242, 0x4242], "circ fast");
+    assert_dm32_slice(&exact, (DATA + 2, &[0x4242, 0x4242]), "circ exact");
+    assert_dm32_slice(&fast, (DATA + 2, &[0x4242, 0x4242]), "circ fast");
     assert_eq!((exact.core.dag.i[4], fast.core.dag.i[4]), (DATA, DATA));
-    assert_dm32_slice(&exact, 0xC_0100, &[0x4242, 0x4242], "br0 exact");
-    assert_dm32_slice(&fast, 0xC_0100, &[0x4242, 0x4242], "br0 fast");
+    assert_dm32_slice(&exact, (0xC_0100, &[0x4242, 0x4242]), "br0 exact");
+    assert_dm32_slice(&fast, (0xC_0100, &[0x4242, 0x4242]), "br0 fast");
 }
 
 // TRLC-LINKS: REQ-SIM-002
@@ -522,19 +551,18 @@ fn loop_store_in_block2_honours_cleared_imdw2() {
         nop(),
         jump(T, JUMP, at - 1),
     ];
-    let loop_code = [
-        do_until(Cond(0), 1),
-        0x3973_2D80_2000, // R0=R0-R0, DM(I4,M5)=R9, PM(I12,M13)=R11
-        idle(),
-    ];
+    let loop_code = [do_until(Cond(0), 1), 0x3973_2D80_2000, idle()];
     let [exact, fast] = run_both_tiers(&setup, |s| {
         s.core.pe[0].r[9] = patch >> 8;
         s.load_pm48(at - 1, &loop_code).unwrap();
     });
     for (tag, s) in [("exact", &exact), ("fast", &fast)] {
         assert_eq!(s.side.mem.read48(at), Ok(patch), "{tag} pm48");
-        // Pass 3/4 wrote 32-bit NW at `at` (shorts 0x40..0x42, disjoint from PM48 shorts 0x60..0x63).
-        assert_eq!(s.read_dm32(at), Some((patch >> 16) as u32), "{tag} nw32");
+        assert_eq!(
+            s.read_dm32(at),
+            Some(u32::try_from(patch >> 16).unwrap()),
+            "{tag} nw32"
+        );
     }
 }
 

@@ -218,10 +218,12 @@ impl ExtMem for SdramX16 {
     }
     // TRLC-LINKS: REQ-SIM-018
     fn fetch(&mut self, addr: u32, visa: bool) -> Option<u64> {
-        if (visa && !self.has_visa) || (!visa && addr >= self.fetch_limit) {
-            return None;
-        }
-        self.read(addr, if visa { Width::W16 } else { Width::W48 })
+        let allowed = if visa {
+            self.has_visa
+        } else {
+            addr < self.fetch_limit
+        };
+        allowed.then(|| self.read(addr, if visa { Width::W16 } else { Width::W48 }))?
     }
     // TRLC-LINKS: REQ-SIM-018
     #[cfg(feature = "snapshot")]

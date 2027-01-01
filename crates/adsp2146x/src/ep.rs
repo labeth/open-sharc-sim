@@ -384,22 +384,7 @@ fn ep_block_mode(dm: u32) -> EpMode {
 impl Adsp2146x {
     // TRLC-LINKS: REQ-SIM-008
     pub(crate) fn ep_init(&mut self) {
-        let ext = self.spec().ext_mem;
-        let has_ddr2 = matches!(ext.kind, sharc_chip::ExtMemKind::Ddr2);
-        let mut g = [0usize; NGLOB];
-        for (id, addr, name, rst, mut wm, mut fl) in EP_GLOBAL {
-            if !has_ddr2 && id >= DDR2CTL0 {
-                continue;
-            }
-            if (AMICTL0..=AMICTL0 + 3).contains(&id) {
-                wm |= ext.ami_width_mask;
-            }
-            if ext.keep_epctl_on_run_reset && id == EPCTL {
-                fl |= KEEP_RUN;
-            }
-            g[id as usize] = self.r.add((addr, name), (rst, wm, 0, fl), (Blk::Ep, id, 0));
-        }
-        self.ep.reg = g;
+        self.ep.reg = self.ep_global_regs();
         for c in 0..2u32 {
             let r = self.ep_dma_regs(c);
             let ch = self.dma_new(DmaCh {
@@ -417,6 +402,26 @@ impl Adsp2146x {
                 ..Default::default()
             };
         }
+    }
+
+    // TRLC-LINKS: REQ-SIM-008
+    fn ep_global_regs(&mut self) -> [usize; NGLOB] {
+        let ext = self.spec().ext_mem;
+        let has_ddr2 = matches!(ext.kind, sharc_chip::ExtMemKind::Ddr2);
+        let mut g = [0usize; NGLOB];
+        for (id, addr, name, rst, mut wm, mut fl) in EP_GLOBAL {
+            if !has_ddr2 && id >= DDR2CTL0 {
+                continue;
+            }
+            if (AMICTL0..=AMICTL0 + 3).contains(&id) {
+                wm |= ext.ami_width_mask;
+            }
+            if ext.keep_epctl_on_run_reset && id == EPCTL {
+                fl |= KEEP_RUN;
+            }
+            g[id as usize] = self.r.add((addr, name), (rst, wm, 0, fl), (Blk::Ep, id, 0));
+        }
+        g
     }
 
     // TRLC-LINKS: REQ-SIM-008
@@ -1438,12 +1443,16 @@ mod tests_2137x {
         t.wn("SDCTL", ctl | (1 << 14));
         assert_eq!(t.rn("SDCTL"), ctl);
         t.wn("EPCTL", 0xf3);
-        assert_eq!(t.p.ext_bank(0x0400_0000), Some(ExtBank::Sdram(1)));
-        assert_eq!(t.p.ext_bank(0x0500_0000), None);
-        assert!(!t.p.ddr2_ready());
+        assert_eq!(
+            (
+                t.p.ext_bank(0x0400_0000),
+                t.p.ext_bank(0x0500_0000),
+                t.p.ddr2_ready(),
+            ),
+            (Some(ExtBank::Sdram(1)), None, false)
+        );
         assert!(t.p.ext_access(0x0400_0000, true, &mut t.c));
-        assert_eq!(t.rn("SDSTAT"), 8);
-        assert!(t.p.sdram_ready());
+        assert_eq!((t.rn("SDSTAT"), t.p.sdram_ready()), (8, true));
         t.wn("SDCTL", ctl | (1 << 15));
         assert_eq!(t.rn("SDSTAT"), 10);
         assert!(t.p.ext_access(0x0400_0001, false, &mut t.c));
@@ -1455,6 +1464,10 @@ mod tests_2137x {
         assert_eq!((t.rn("SDCTL"), t.rn("SDSTAT")), (ctl, 8));
         t.reset(ResetKind::Soft);
         assert_eq!(t.rn("SDSTAT"), 0);
+        check_ami_width_21371(&mut t);
+    }
+
+    fn check_ami_width_21371(t: &mut T) {
         t.wn("EPCTL", 0xf0);
         t.wn("AMICTL1", 1 | 2 | (23 << 6));
         assert_eq!(t.rn("AMICTL1"), 1 | 2 | (23 << 6));

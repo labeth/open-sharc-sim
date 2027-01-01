@@ -44,19 +44,35 @@ impl Adsp2146x {
         let Some(s) = self.sdram_spec() else {
             return;
         };
-        let mut add = |id: usize, addr: u32, name: &str, rst: u32, mask: u32, flags: u8| {
-            self.sdram.reg[id] = self.r.add(
-                (addr, name),
-                (rst, mask, 0, flags),
-                (Blk::Sdram, u16::try_from(id).unwrap(), 0),
-            );
-        };
-        add(CTL, 0x1800, "SDCTL", s.ctl_reset, s.ctl_mask, KEEP_RUN);
-        add(RRC, 0x1802, "SDRRC", s.rrc_reset, s.rrc_mask, KEEP_RUN);
-        add(STAT, 0x1803, s.stat_name, s.stat_reset, 0, KEEP_RUN | RO);
-        if s.has_stat1 {
-            add(STAT1, 0x1843, "SDSTAT1", 0, 0, KEEP_RUN | RO | STUB);
+        let specs = [
+            (CTL, (0x1800, "SDCTL"), (s.ctl_reset, s.ctl_mask, KEEP_RUN)),
+            (RRC, (0x1802, "SDRRC"), (s.rrc_reset, s.rrc_mask, KEEP_RUN)),
+            (
+                STAT,
+                (0x1803, s.stat_name),
+                (s.stat_reset, 0, KEEP_RUN | RO),
+            ),
+        ];
+        for (id, loc, cfg) in specs {
+            self.sdram_add_reg(id, loc, cfg);
         }
+        if s.has_stat1 {
+            self.sdram_add_reg(STAT1, (0x1843, "SDSTAT1"), (0, 0, KEEP_RUN | RO | STUB));
+        }
+    }
+
+    // TRLC-LINKS: REQ-SIM-008
+    fn sdram_add_reg(
+        &mut self,
+        id: usize,
+        (addr, name): (u32, &str),
+        (rst, mask, fl): (u32, u32, u8),
+    ) {
+        self.sdram.reg[id] = self.r.add(
+            (addr, name),
+            (rst, mask, 0, fl),
+            (Blk::Sdram, u16::try_from(id).unwrap(), 0),
+        );
     }
 
     // TRLC-LINKS: REQ-SIM-008
@@ -161,9 +177,7 @@ impl Adsp2146x {
 
     // TRLC-LINKS: REQ-SIM-008
     fn sdram_start_init(&mut self, ctl: u32) -> bool {
-        let bad_fields =
-            ctl & (1 << 16) == 0 || ctl & 3 < 2 || (ctl >> 4) & 15 == 0 || (ctl >> 24) & 7 == 0;
-        if bad_fields {
+        if sdram_ctl_invalid(ctl) {
             self.unimpl(
                 "SDRAM initialization with reserved width/CAS/timing fields (HWR A-33..A-35)",
             );
@@ -219,6 +233,14 @@ impl Adsp2146x {
         };
         clocks * PS_PER_S / self.ep_clk_hz().max(1)
     }
+}
+
+// TRLC-LINKS: REQ-SIM-008
+/// True when `SDCTL` has reserved width, CAS or timing fields (HWR A-33..A-35).
+fn sdram_ctl_invalid(ctl: u32) -> bool {
+    let bad_width_cas = ctl & (1 << 16) == 0 || ctl & 3 < 2;
+    let bad_timing = (ctl >> 4) & 15 == 0 || (ctl >> 24) & 7 == 0;
+    bad_width_cas || bad_timing
 }
 
 // TRLC-LINKS: REQ-SIM-008

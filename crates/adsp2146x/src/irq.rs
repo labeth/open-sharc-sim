@@ -402,10 +402,8 @@ mod tests_2137x {
         t.p.dai_irq_event(28, true, &mut t.c);
         assert!(!t.c.line[0]);
         t.p.dai_irq_event(28, false, &mut t.c);
-        assert!(t.c.line[0]);
-        assert_eq!(t.rn("DAI_IRPTL_HS"), 1 << 28);
-        assert!(t.c.line[0]);
-        assert_eq!(t.rn("DAI_IRPTL_H"), 1 << 28);
+        assert_eq!((t.c.line[0], t.rn("DAI_IRPTL_HS")), (true, 1 << 28));
+        assert_eq!((t.c.line[0], t.rn("DAI_IRPTL_H")), (true, 1 << 28));
         assert!(!t.c.line[0]);
         for (s, n) in [
             (src::SPI, 1),

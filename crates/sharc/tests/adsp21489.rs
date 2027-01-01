@@ -50,8 +50,13 @@ fn ram_boundaries_and_aliases_match_the_5mbit_data_sheet() {
         s.side.mem.read(0x49000, Width::W64).unwrap() & 0xFFFF_FFFF,
         0x12345678
     );
-    assert!(s.side.mem.write(0x91FFF, Width::W32, 0).is_err());
-    assert!(s.side.mem.write(0x8C000, Width::W48, nop()).is_ok());
-    assert!(s.side.mem.write(0x93FFF, Width::W48, nop()).is_ok());
-    assert!(s.side.mem.write(0x94000, Width::W48, nop()).is_err());
+    let checks = [
+        (s.side.mem.write(0x91FFF, Width::W32, 0).is_ok(), false),
+        (s.side.mem.write(0x8C000, Width::W48, nop()).is_ok(), true),
+        (s.side.mem.write(0x93FFF, Width::W48, nop()).is_ok(), true),
+        (s.side.mem.write(0x94000, Width::W48, nop()).is_ok(), false),
+    ];
+    for (got, want) in checks {
+        assert_eq!(got, want);
+    }
 }

@@ -254,18 +254,25 @@ impl Sharc {
             return self.word_space_move(&pm, a, mm);
         }
         let acc = self.byte_acc(&pm, a, mm);
-        if mm.sub.is_some() && self.imdw_byte(acc.lane().addr) {
-            // a false condition accesses nothing
-            if !(acc.ex || acc.pey) {
-                return Some(Ok(()));
-            }
-            self.side.report(
-                "40-bit (bw)/(sw) access in byte space (PRM table 6-3): not modelled".into(),
-            );
+        if self.skip_imdw_subword(mm, &acc) {
             return Some(Ok(()));
         }
         self.charge_byte(&acc);
         Some(self.byte_move(&acc, out, bus))
+    }
+
+    // TRLC-LINKS: REQ-SIM-002
+    /// 40-bit `(bw)`/`(sw)` access in byte space (PRM table 6-3): not modelled.
+    fn skip_imdw_subword(&mut self, mm: MemMod, acc: &ByteAcc) -> bool {
+        if !(mm.sub.is_some() && self.imdw_byte(acc.lane().addr)) {
+            return false;
+        }
+        if acc.ex || acc.pey {
+            self.side.report(
+                "40-bit (bw)/(sw) access in byte space (PRM table 6-3): not modelled".into(),
+            );
+        }
+        true
     }
 
     // TRLC-LINKS: REQ-SIM-002

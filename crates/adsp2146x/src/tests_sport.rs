@@ -736,12 +736,56 @@ fn sport_21371_dma_signed_modify_wraps_at_19_bits() {
     assert_eq!(t.c.latched[6], 1);
 }
 
+fn attach_tdm_rx_lane(t: &mut T, pin: u8, (origin, period): (Ps, Ps)) {
+    t.c.audio.push((
+        pin,
+        Box::new(Dev {
+            tx: Default::default(),
+            gen: Box::new(move |at, n, b| {
+                let frame = u32::try_from((at - origin) / period).unwrap();
+                AudioFrame {
+                    at,
+                    // MFD=1: carry the preceding word's LSB across slots and frames.
+                    slots: (0..n)
+                        .map(|s| {
+                            let i = frame * 8 + u32::try_from(s).unwrap();
+                            let word = 0x9000_0000 | u32::from(pin) << 16 | i;
+                            (word >> 1) | (i.wrapping_sub(1) << 31)
+                        })
+                        .collect(),
+                    slot_bits: b,
+                }
+            }),
+        }),
+    ));
+}
+
+fn write_ping_pong_tcb(t: &mut T, lane: char, (desc, buf): (u32, u32)) {
+    for block in 0..2 {
+        let next = desc + (1 - block) * 4 + 3;
+        for (k, w) in [next, 128, 1, buf + block * 128].into_iter().enumerate() {
+            t.c.wr(desc + block * 4 + u32::try_from(k).unwrap(), w);
+        }
+    }
+    t.wn(&format!("CPSP7{lane}"), (desc + 3) & 0x7FFFF);
+}
+
+fn verify_tdm_lane_buffer(t: &T, pin: u32, buf: u32) {
+    for i in 0..32 * 8u32 {
+        assert_eq!(
+            t.c.rd(buf + i),
+            0x9000_0000 | pin << 16 | i,
+            "pin {pin}, word {i}"
+        );
+    }
+}
+
 // TRLC-LINKS: REQ-SIM-008
 #[test]
 fn sport_21371_tdm_ping_pong_two_lanes() {
     let mut t = part_21371();
     for a in 0x2478..=0x247B {
-        t.wr(a, 0); // DAI buffers are inputs.
+        t.wr(a, 0);
     }
     field(&mut t, 0x2435, ((5, 5), 1)); // SPORT7 clock from PB02
     field(&mut t, 0x2454, ((5, 5), 0)); // SPORT7 FS from PB01
@@ -749,29 +793,8 @@ fn sport_21371_tdm_ping_pong_two_lanes() {
     field(&mut t, 0x2446, ((18, 6), 3)); // SPORT7 B from PB04
     const ORIGIN: Ps = 1_000_000;
     const PERIOD: Ps = 10_000_000;
-    for pin in [3, 4] {
-        t.c.audio.push((
-            pin,
-            Box::new(Dev {
-                tx: Default::default(),
-                gen: Box::new(move |at, n, b| {
-                    let frame = u32::try_from((at - ORIGIN) / PERIOD).unwrap();
-                    AudioFrame {
-                        at,
-                        // MFD=1: carry the preceding word's LSB across slots and frames.
-                        slots: (0..n)
-                            .map(|s| {
-                                let i = frame * 8 + u32::try_from(s).unwrap();
-                                let word = 0x9000_0000 | (pin as u32) << 16 | i;
-                                (word >> 1) | (i.wrapping_sub(1) << 31)
-                            })
-                            .collect(),
-                        slot_bits: b,
-                    }
-                }),
-            }),
-        ));
-    }
+    attach_tdm_rx_lane(&mut t, 3, (ORIGIN, PERIOD));
+    attach_tdm_rx_lane(&mut t, 4, (ORIGIN, PERIOD));
     t.p.set_audio_clock(
         crate::AudioClockPins {
             fs: 1,
@@ -780,44 +803,38 @@ fn sport_21371_tdm_ping_pong_two_lanes() {
         Some(ExtAudioClock::from_rate(ORIGIN, 100_000, 256)),
         &mut t.c,
     );
-    // Ping-pong layout: each block is 16 frames x 8 slots. TCB points to
-    // the last word; the next pointer contains PCI.
-    for (c, desc, buf) in [('A', 0x98100, 0x99000), ('B', 0x98110, 0x99200)] {
-        for block in 0..2 {
-            let next = desc + (1 - block) * 4 + 3;
-            for (k, w) in [next, 128, 1, buf + block * 128].into_iter().enumerate() {
-                t.c.wr(desc + block * 4 + u32::try_from(k).unwrap(), w);
-            }
-        }
-        t.wn(&format!("CPSP7{c}"), (desc + 3) & 0x7FFFF);
-    }
-    // DMA both lanes, 32-bit words, receive; slot select raw address MR7CS0.
+    write_ping_pong_tcb(&mut t, 'A', (0x98100, 0x99000));
+    write_ping_pong_tcb(&mut t, 'B', (0x98110, 0x99200));
     t.wr(0x4809, 0xFF);
     t.wn("SPCTL7", (31 << 4) | (1 << 13) | (0xF << 18));
     t.wn("SPMCTL7", (7 << 5) | (1 << 1) | 1 | (1 << 23));
     t.run(ORIGIN + 32 * PERIOD + 100_000);
-    for (pin, buf) in [(3, 0x99000), (4, 0x99200)] {
-        for frame in 0..32 {
-            for slot in 0..8 {
-                assert_eq!(
-                    t.c.rd(buf + frame * 8 + slot),
-                    0x9000_0000 | pin << 16 | (frame * 8 + slot),
-                    "pin {pin}, frame {frame}, slot {slot}"
-                );
-            }
-        }
-    }
-    assert_eq!(t.c.latched[11], 4, "two block completions per lane");
-    assert_eq!(t.rn("CSP7A"), 128);
-    assert_eq!(t.rn("IISP7A"), 0x19000);
-    assert_eq!(t.rn("SPERRSTAT"), 0);
-    // Disabling a DMA and its channel stops writes while the other lane runs.
+    verify_tdm_lane_buffer(&t, 3, 0x99000);
+    verify_tdm_lane_buffer(&t, 4, 0x99200);
+    assert_eq!(
+        (
+            t.c.latched[11],
+            t.rn("CSP7A"),
+            t.rn("IISP7A"),
+            t.rn("SPERRSTAT")
+        ),
+        (4, 128, 0x19000, 0)
+    );
     let ctl = t.rn("SPCTL7");
     t.wn("SPCTL7", ctl & !((1 << 18) | (1 << 19)));
     t.wn("SPMCTL7", (7 << 5) | (1 << 1) | (1 << 23));
     t.run(2 * PERIOD);
     assert_eq!(t.rn("IISP7A"), 0x19000);
     assert_ne!(t.rn("IISP7B"), 0x19200);
+}
+
+fn fill_tx_block(t: &mut T, (desc, next): (u32, u32), (buf, tag): (u32, u32)) {
+    for (i, w) in [next, 128, 1, buf].into_iter().enumerate() {
+        t.c.wr(desc + u32::try_from(i).unwrap(), w);
+    }
+    for i in 0..128 {
+        t.c.wr(buf + i, tag | i);
+    }
 }
 
 // TRLC-LINKS: REQ-SIM-008
@@ -837,17 +854,8 @@ fn sport_21371_tdm_tx_preserves_last_bit_across_dma_blocks() {
         Some(ExtAudioClock::from_rate(1_000_000, 48_000, 256)),
         &mut t.c,
     );
-    for (desc, next, buf, tag) in [
-        (0x98100, 0x98113, 0x99000, 0x8123_0000),
-        (0x98110, 0x98103, 0x99200, 0x4567_0000),
-    ] {
-        for (i, w) in [next, 128, 1, buf].into_iter().enumerate() {
-            t.c.wr(desc + u32::try_from(i).unwrap(), w);
-        }
-        for i in 0..128 {
-            t.c.wr(buf + i, tag | i);
-        }
-    }
+    fill_tx_block(&mut t, (0x98100, 0x98113), (0x99000, 0x8123_0000));
+    fill_tx_block(&mut t, (0x98110, 0x98103), (0x99200, 0x4567_0000));
     t.wn("CPSP0A", 0x18103);
     t.wn("SP0CS0", 0xff);
     t.wn("SPCTL0", (31 << 4) | (1 << 13) | (3 << 18) | (1 << 25));
@@ -916,13 +924,16 @@ fn spi_21371_reserved_extensions_and_slave_core_status() {
     );
     t.wn("TXSPI", 0x89AB_CDEF);
     let out = t.p.spi_slave_xfer(0, (0x1234_5678, 32), &mut t.c);
-    assert_eq!(out, 0x89AB_CDEF);
-    assert_ne!(t.rn("SPISTAT") & (1 << 5), 0);
-    assert_eq!(t.rn("SPISTAT") & (1 << 3), 0);
-    assert!(t.c.line[1]);
-    assert_eq!(t.rn("RXSPI_SHADOW"), 0x1234_5678);
-    assert!(t.c.line[1]);
-    assert_eq!(t.rn("RXSPI"), 0x1234_5678);
+    assert_eq!(
+        (
+            out,
+            t.rn("SPISTAT") & (1 << 5) != 0,
+            t.rn("SPISTAT") & (1 << 3)
+        ),
+        (0x89AB_CDEF, true, 0)
+    );
+    assert_eq!((t.c.line[1], t.rn("RXSPI_SHADOW")), (true, 0x1234_5678));
+    assert_eq!((t.c.line[1], t.rn("RXSPI")), (true, 0x1234_5678));
     assert!(!t.c.line[1]);
 }
 
