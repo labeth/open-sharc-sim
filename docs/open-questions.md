@@ -308,13 +308,15 @@ Each item: question, source, choice made.
 10. **#bffwrp-field** `BFFWRP = Rn` register form: which register field holds Rn is not drawn
     (PGR 11-89, table 12-11). Model (sharc-isa and core): the Rx field (bits 7-4).
 11. **#recips** RECIPS/RSQRTS seed ROM tables not published (PGR 11-41, 11-43: "8-bit"/"4-bit
-    accurate", the index bits and the seed exponent only). Exact table unknown until the probe
-    run on hardware. Model: RECIPS entry = 2/(a+b) over its input interval [a, b), to 23 fraction
-    bits (|seed*x - 1| <= 1/257 < 2^-8 everywhere; a 7-bit-rounded table would miss 2^-8);
-    RSQRTS uses the lower endpoint of each interval, truncates the normalized reciprocal square
-    root to seven fraction bits and clamps it below 2. This matches CCES simulator checks on
-    ADSP-21371 and ADSP-21489. The manual specifies accuracy, not rounding; hardware has not
-    confirmed the model. Exponents are as documented (-e-1, -floor(e/2)-1).
+    accurate", the index bits and the seed exponent only). Exact hardware tables are unknown
+    until probed on silicon. The simulator delegates both seeds to `sharc_isa::seed::{recips,
+    rsqrts}` in `open-sharc-toolchain`, which satisfies PGR 11-41 and 11-43 (RECIPS entry =
+    2/(a+b) to 23 fraction bits, |seed*x - 1| <= 1/257 < 2^-8; RSQRTS error < 2^-4 with
+    exponents -e-1 and -floor(e/2)-1). `open-sharc-toolchain` v0.4.0 uses a 4-bit
+    interval-midpoint RSQRTS table; a 7-bit lower-endpoint truncation formula was also
+    observed to match the Analog Devices CCES 2.12.1 simulator on ADSP-21371 and ADSP-21489
+    (observed with CCES 2.12.1, not in a public manual, not confirmed on hardware). Simulator
+    tests assert only the public PGR 11-43 bound and pass with either table.
 12. **#cond14** Condition code 14 is BM on ADSP-21368/2146x and SF on ADSP-214xx (PGR table 10-4
     footnote); the ADSP-21469 is both. Model: SF (bit FIFO).
 13. **#loop-early** Counter loops: hardware decrements CURLCNTR and pops the loop stack when the
@@ -342,8 +344,11 @@ Each item: question, source, choice made.
     000 00010.
 20. **#dual-same-reg** Dual add/subtract with Ra = Rs: which result is kept is not stated. Model:
     the subtraction.
-21. **#simd-uncompl-store** SIMD store of a register without complement (DAG, sequencer): implicit
-    transfer not described (PGR 4-104). Model: explicit store only.
+21. **#simd-uncompl-store** SIMD store of a register without complement (PGR 2-13, 6-4, 4-104;
+    PRM 7-4): DAG registers (`I`, `M`, `L`, `B`) are shared by PEx and PEy, so a SIMD store
+    writes the pre-modify DAG value to both PEx's address and PEy's implicit slot (suppressed
+    by long-word accesses and SHARC+ IMDW blocks). Other uncomplemented registers (sequencer,
+    system) perform the explicit store only.
 22. **#ustat-px** `PX = USTAT1` loads PX1 = USTAT1 and PX2 = USTAT2 (PGR 2-16, in the SIMD
     section). Model: not modelled; PX = USTAT1 duplicates USTAT1 into both halves.
 23. **#stkyy-reset** STKYy reset value shown as 0x05400000 (stack empty bits) although the stack
@@ -364,10 +369,11 @@ Each item: question, source, choice made.
 28. **#dxe** [ADI EE-110](https://www.analog.com/media/en/technical-documentation/application-notes/EE-110.pdf)
     p. 1 and the [CCES Linker and Utilities Manual](https://www.analog.com/media/en/dsp-documentation/software-manuals/cces-linkerutilities-manual.pdf)
     rev 2.3 ch. 8 describe ELF executables and memory maps. Neither specifies the byte layout
-    of `AnonADI` or `segmentInfo`. Which versions share those tags and payload strides? The
-    importer accepts only the profile checked against our own ADSP-21371 CCES 2.12.1 builds
-    and their linker maps. It rejects ambiguous strides and requires the caller to classify
-    NOBITS sections because the records do not establish whether to clear them.
+    of `AnonADI` (`0x70000002`), `segmentInfo` (`0x70000003`) or big-endian word strides.
+    Observed with Analog Devices CCES 2.12.1, not in a public manual, not confirmed on
+    hardware. `crates/sharc/src/elf/dxe.rs` resolves the target processor and SRAM bounds via
+    `sharc-chip`, rejects unknown tags, widths, strides or ambiguous NOBITS sections with clear
+    errors, and holds no vendor code, tables or files.
 
 
 ## sharc: SHARC+ core (ADSP-2156x, `plus` module)

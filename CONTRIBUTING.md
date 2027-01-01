@@ -18,6 +18,12 @@ they own, or their own build), the way QEMU or MAME do; it never ships or requir
 Tests use only manual examples, synthetic programs and code we write ourselves. Checks that
 run vendor firmware live outside this repository.
 
+Facts learnt by observing how the vendor's tools behave (results of their simulator, or the
+layout of files they write) may be implemented, provided no vendor code, headers, libraries,
+linker files, disassembly or copied tables enter this repository. Every such fact must be
+marked in code and documentation as observed, naming the tool and version, and stating that it
+is not in a public manual and not confirmed on hardware.
+
 Every behaviour cites its source document and section in a comment (e.g. `// PGR 9-12`,
 `// HWR 7-63`). Unknown behaviour is reported loudly (`unimpl!`) rather than guessed;
 ambiguities go to `docs/open-questions.md` with the page.

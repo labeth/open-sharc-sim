@@ -105,60 +105,50 @@ the option for SHARC+ code (the default is the ADSP-2146x).
 | peripherals | none: `sharc-dbg` runs the core alone | none |
 | speed | fast path and JIT | reference interpreter only, so slower |
 
-### ADSP-21371
+### Classic boards, DXE images and SPI boot
 
-`sharc-dbg` attaches a peripheral bus for this target. Direct loads start at 266 MHz
-unless `--cclk` overrides it. SPI boot starts at 96 MHz. Both use a 16 MHz CLKIN for
-subsequent PMCTL writes. The ISA has no VISA mode. SRAM aliases and holes follow
-[data sheet table 3](https://www.analog.com/media/en/technical-documentation/data-sheets/adsp-21371_21375.pdf).
+Pass `--board` (or `--clkin HZ`) to `sharc-dbg` to attach the on-chip peripheral bus
+(`sharc_tools::board::Board`) to any classic SHARC chip (`ADSP-21371`, `ADSP-21469`,
+`ADSP-21489`). Without `--clkin`, the board uses a 25 MHz reference clock; direct loads
+preserve the core's initial `--cclk` until software programs `PMCTL`.
 
 ```sh
 sharc-dbg --exact app.elf
-sharc-dbg --exact --entry 0x90004 --cclk 96000000 app.dxe
-sharc-dbg --exact --spi-boot app.ldr --spi-hz 20000000
+sharc-dbg --exact -mcpu=adsp-21371 --board --clkin 25000000 --entry 0x90004 app.dxe
+sharc-dbg --exact -mcpu=adsp-21371 --spi-boot app.ldr --spi-hz 20000000
 ```
 
-The CCES reader accepts linked ADSP-21371 ELF32 DXEs with unambiguous PM/DM
-storage and internal loads. It imports symbols, not CCES DWARF. Omit `--entry` to
-use a nonzero ELF entry. For each ambiguous NOBITS section, use `--no-init INDEX`
-to preserve a reservation or `--zero-fill INDEX` to clear SRAM. Check the linker
-map before choosing. Initialized external DXE sections are unsupported.
+The CCES DXE importer (`crates/sharc/src/elf/dxe.rs`) accepts linked ELF32 DXEs for any
+chip described in `sharc-chip` with unambiguous PM/DM storage and internal loads. The
+processor-specific `AnonADI` and `segmentInfo` record layouts and big-endian payload
+strides were observed with Analog Devices CCES 2.12.1 (not in a public manual, not
+confirmed on hardware; see `docs/open-questions.md` `#dxe`). It imports symbols, not CCES
+DWARF. Omit `--entry` to use a nonzero ELF entry. For each ambiguous NOBITS section, pass
+`--no-init INDEX` to preserve a reservation or `--zero-fill INDEX` to clear SRAM.
+Initialized external DXE sections are unsupported.
 
-SPI boot clocks the binary stream continuously, LSB first, at 20 MHz by default.
-Use the updated `adsp-2137x` toolchain kernel: it splits zero runs into blocks of at most
-128 words and starts the self-modifying final loop one NOP before the reset vector.
-The debugger reports receive overruns instead of pausing the host. For older streams
-try `--spi-hz 2000000`. After the last transfer, `c` runs the remaining loader code.
+`--spi-boot` clocks a binary SPI slave boot stream continuously, LSB first, at 20 MHz by
+default, on any classic chip whose `BootSpec` supports SPI slave boot. The debugger reports
+receive overruns instead of pausing the host; lower `--spi-hz` if a boot kernel drains
+more slowly. After the last transfer, `c` runs the remaining loader code.
 
-Use `io status` and `io log` to inspect clocks and diagnostics. `io clock 1 2 48000 256`
-declares a 48 kHz frame clock on DAI1 with 256 bit clocks on DAI2. Drive the first
-falling edge separately with `io dai 1 1` then `io dai 1 0`. `io ds 0`, `io spi 0x12345678`
-and `io ds 1` exchange one 32-bit word. For sample data, connect an `AudioPeer` to
-`sharc_tools::adsp21371::Board`.
+When a board is attached, `io status` and `io log` inspect clocks and diagnostics.
+`io clock 1 2 48000 256` declares a 48 kHz frame clock on DAI1 with 256 bit clocks on DAI2.
+`io dai PIN LEVEL` drives a DAI pin, and `io ds 0` / `io spi WORD` / `io ds 1` exchanges
+one 32-bit SPI word. For audio sample streams, connect an `AudioPeer` to
+`sharc_tools::board::Board`.
 
-Compare cycle counts on the same simulator with the same memory placement and
-clock setup. On direct load, `--cclk` sets the core clock but does not program
-the board PLL. With a 16 MHz input the external port starts at 48 MHz. Run the
-board's PMCTL setup before timing SDRAM or external instruction fetches.
+SDRAM timing on ADSP-21371 and ADSP-21489 is a conservative per-word estimate (ignoring
+open-row state and refresh; see `docs/adsp21489.md` and `docs/open-questions.md` #59).
+Observation of the CCES 2.12.1 simulator on 64-word SDRAM transfers showed no extra cycles
+over SRAM (observed with CCES 2.12.1, not in a public manual, not confirmed on hardware).
+`--exact` checks execution rules, not cycle accuracy or bit-identical
+[reciprocal square root seeds](docs/open-questions.md).
 
-The SDRAM model initializes on first access and charges CL + tRCD + 2 external
-clocks per word for both reads and writes. At 264/132 MHz with CL3 and tRCD3,
-1,264 accesses add 20,224 core cycles. This estimate ignores sequential reads,
-row state and refresh (2137x HWR 3-41 to 3-44). A CCES simulator test of 64
-word transfers showed no extra cycles over SRAM. Neither result establishes a
-hardware deadline. `--exact` checks execution rules, not cycle accuracy or
-bit-identical [reciprocal square root seeds](docs/open-questions.md).
-
-Shared 2146x peripherals outside the tested
-21371 subset may still expose other-device registers. No internal ROM image is
-included. Recreate saved states when changing simulator versions.
-The ADSP-21489 uses the ADSP-2146x core pipeline and memory layout at 450 MHz by default.
-Like the 2146x, the debugger alone has no external memory or peripherals; an embedded board
-model selects the 21489 peripherals separately.
-
-`sharc-dbg` has no external DDR2 for the ADSP-2146x: a program with data or code there does not
-load. The 64-bit floating-point values of the ADSP-2156x are shown as their two 32-bit registers
-or words.
+No internal ROM image is included. Standalone `sharc-dbg` without a board or external
+memory does not load external code or data; an embedded board supplies its own external
+storage. The 64-bit floating-point values of the ADSP-2156x are shown as their two 32-bit
+registers or words.
 
 ### 40-bit data
 
@@ -178,6 +168,7 @@ size and contents fit one, and `x NAME N f40` shows N of them:
 
 | crate | what |
 |---|---|
+| `crates/sharc-chip` | single data-driven description of each SHARC chip (memory map, ISA, clocks, external memory, peripherals, boot modes) |
 | `crates/sharc` | the SHARC core: computation units, register files, address generators, sequencer, interrupts, internal memory, SHARC+ (`plus`), a reference interpreter, a fast path (predecoded blocks and a Cranelift loop JIT), the GDB and DAP debug servers and the profiler |
 | `crates/adsp2146x` | the ADSP-2146x on-chip peripherals: DMA, SPI, serial ports, signal routing unit, PCG, ASRC, S/PDIF, UART, TWI, link ports, timers, external port (DDR2/AMI), FIR/IIR accelerators |
 | `crates/sim-core` | time base, clocks, event scheduler and the signal types chips exchange (MIT) |
@@ -200,6 +191,16 @@ should be run again.
   arithmetic flags there (4-9 and 4-73). The simulator did so only for the IRQ pins and the core timer,
   which is right for the ADSP-2146x only. After another handler returned, the program could go on with changed
   flags, or without SIMD.
+
+- **SIMD store of DAG/address registers (`I`, `M`, `L`, `B`).** Previously only the explicit
+  PEx word was written; by PGR 2-13, 6-4 and PRM 7-4 the shared DAG register's pre-modify
+  value is also written to PEy's implicit slot (suppressed by long-word accesses and SHARC+
+  IMDW blocks). Fixed in every execution tier.
+- **Self-rewriting loop-end instructions (`FINAL_INIT` SPI boot).** Previously a loop-end
+  instruction that overwrote itself took effect on the very next pass instead of draining the
+  three already-fetched instructions in the classic 5-stage pipeline (PGR 4-58, Loader Manual
+  5-30..5-32, EE-345 listing 7), and clearing `SYSCTL.IMDW0` inside `FINAL_INIT` halted on
+  internal ROM/reserved space. Fixed in every execution tier.
 
 Neither point has been checked on a chip. `crates/sharc/tests/dual.s` asks a chip about the first.
 
