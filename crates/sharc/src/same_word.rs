@@ -3,7 +3,7 @@
 //! result depends on the order of the two accesses. DM is complete before PM (PGR 7-20), and in SIMD
 //! both words of a bus move together (PGR 7-42), so two overlapping pairs meet in one or two words.
 
-use crate::mem::{self, Loc, Space, Width};
+use crate::mem::{self, shorts, Loc, Space, Width};
 use std::collections::BTreeMap;
 
 /// The words of one access: PEx's and PEy's, each with its address.
@@ -53,16 +53,6 @@ pub(crate) fn place_in(addr: u32, w: Width, mem: &mem::InternalMem) -> Option<Lo
     match mem::space(addr) {
         Space::Iop | Space::Ext => place(addr, w, mem.chip.is_plus()),
         _ => mem.locate_ram(addr, w),
-    }
-}
-
-// TRLC-LINKS: REQ-SIM-009
-const fn shorts(w: Width) -> usize {
-    match w {
-        Width::W16 => 1,
-        Width::W32 => 2,
-        Width::W48 => 3,
-        Width::W64 => 4,
     }
 }
 

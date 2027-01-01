@@ -718,6 +718,11 @@ struct BlockRun {
     irptl0: u32,
     lirptl0: u32,
     gen0: u64,
+    /// The external memory's code generation when its code was decoded.
+    xgen0: Option<u64>,
+    /// The code of the innermost loop: a store to it takes the general path, which knows what
+    /// the pipeline has fetched (`Sharc::loop_fetches`).
+    lcode: Option<mem::CodeSpan>,
     pc0: u32,
     xcode: bool,
     no_jit: bool,
@@ -1575,6 +1580,8 @@ impl Sharc {
             irptl0: self.core.irptl,
             lirptl0: self.core.lirptl,
             gen0: blk.gen,
+            xgen0: blk.xgen,
+            lcode: self.loop_code(),
             pc0: blk.pc,
             xcode: blk.xgen.is_some(),
             no_jit: blk.hits == u32::MAX,
@@ -1617,21 +1624,25 @@ impl Sharc {
         } else {
             i.wrapping_add(self.md(m))
         };
-        r.data_ok(a) && (!m.write || !self.write_hits_code(a, r.simd))
+        r.data_ok(a) && (!m.write || !self.write_hits_code(r, a, r.simd))
     }
 
     // TRLC-LINKS: REQ-SIM-002
     fn xmove_ready(&self, r: &BlockRun, (addr, reg, write): (Addr, Ureg, bool)) -> bool {
         let a = self.xaddr(addr).0;
         let has_y = BlockRun::xmove_has_y(r.simd, reg, write);
-        r.xmove_ok(a, reg, write) && (!write || !self.write_hits_code(a, has_y))
+        r.xmove_ok(a, reg, write) && (!write || !self.write_hits_code(r, a, has_y))
     }
 
     // TRLC-LINKS: REQ-SIM-002
-    /// Whether an internal RAM normal-word store at `a` (and `a + 1` when `has_y`) hits a
-    /// tracked code page.
+    /// Whether a normal-word store at `a` (and `a + 1` when `has_y`) hits a tracked code page
+    /// of internal RAM, or the code of the loop it is in.
     #[inline]
-    fn write_hits_code(&self, a: u32, has_y: bool) -> bool {
+    fn write_hits_code(&self, r: &BlockRun, a: u32, has_y: bool) -> bool {
+        let in_loop = |c: &mem::CodeSpan| c.reached(a, mem::Width::W32, r.chip);
+        if r.lcode.as_ref().is_some_and(in_loop) {
+            return true;
+        }
         self.side.mem.nw32_is_code(a) || (has_y && self.side.mem.nw32_is_code(a.wrapping_add(1)))
     }
 
@@ -1685,8 +1696,14 @@ impl Sharc {
     fn block_fetch(&mut self, u: &Uop, acc: u64, bus: &mut dyn mem::SharcBus) -> bool {
         let caches = self.core.eff_mode2() & (M2::CADIS | M2::EXTCADIS) == 0;
         let fetches = !(caches && self.core.icache.contains(u.pc));
-        // the controller refuses the fetch: the general path halts as the reference tier does
-        if fetches && !bus.ext_enabled(u.pc, false, &mut self.side) {
+        // the controller refuses the fetch: the general path halts as the reference tier does,
+        // without asking again
+        let this = Some((u.pc, self.side.cycles + acc));
+        if fetches && self.fetch_refused == this {
+            return false;
+        }
+        if fetches && !self.at_cycle(acc, |s| bus.ext_enabled(u.pc, false, &mut s.side)) {
+            self.fetch_refused = this;
             return false;
         }
         let Some(miss) = self.block_icache(u) else {
@@ -1739,15 +1756,23 @@ impl Sharc {
         };
         let at = self.side.time_of(self.side.cycles + acc);
         self.side.ext_accesses += 1;
-        self.side.ext_ps = bus.ext_wait(
-            mem::ExtTiming {
-                addr: pc,
-                k: mem::ExtAccess::Fetch,
-                w: wt,
-                at,
-            },
-            &mut self.side,
-        );
+        let t = mem::ExtTiming {
+            addr: pc,
+            k: mem::ExtAccess::Fetch,
+            w: wt,
+            at,
+        };
+        self.side.ext_ps = self.at_cycle(acc, |s| bus.ext_wait(t, &mut s.side));
+    }
+
+    // TRLC-LINKS: REQ-SIM-002
+    /// Run `f`, a call of the bus, with the core's time `acc` cycles into the block, where the
+    /// reference tier makes it.
+    fn at_cycle<R>(&mut self, acc: u64, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.side.cycles += acc;
+        let r = f(self);
+        self.side.cycles -= acc;
+        r
     }
 
     // TRLC-LINKS: REQ-SIM-002
@@ -2235,7 +2260,7 @@ impl Sharc {
         if x.leave && !again {
             return After::Stop;
         }
-        if event_due || r.acc >= r.budget || self.block_disturbed(r) {
+        if event_due || r.acc >= r.budget || self.block_disturbed(r, x) {
             return After::Stop;
         }
         if again {
@@ -2271,9 +2296,16 @@ impl Sharc {
 
     // TRLC-LINKS: REQ-SIM-002
     /// An interrupt latched or code written since the block run started.
-    fn block_disturbed(&self, r: &BlockRun) -> bool {
+    fn block_disturbed(&self, r: &BlockRun, x: &UopRun) -> bool {
         let irq = self.core.irptl != r.irptl0 || self.core.lirptl != r.lirptl0;
-        irq || self.side.mem.gen() != r.gen0
+        irq || self.side.mem.gen() != r.gen0 || self.ext_code_written(r, x)
+    }
+
+    // TRLC-LINKS: REQ-SIM-002
+    /// The instruction `x` of a block in external memory wrote to external code.
+    fn ext_code_written(&self, r: &BlockRun, x: &UopRun) -> bool {
+        let gen = || self.side.ext.as_ref().and_then(|e| e.code_gen());
+        r.xcode && x.ext_data && gen() != r.xgen0
     }
 
     // TRLC-LINKS: REQ-SIM-002
@@ -2305,9 +2337,11 @@ impl Sharc {
     fn ext_read(&mut self, at: ExtAt, bus: &mut dyn mem::SharcBus) -> u32 {
         let (addr, w) = (at.addr, mem::Width::W32);
         self.side.ext_accesses += 1;
-        let at = self.side.time_of(self.side.cycles + at.acc) + self.side.ext_ps;
+        let acc = at.acc;
+        let at = self.side.time_of(self.side.cycles + acc) + self.side.ext_ps;
         let k = mem::ExtAccess::Read;
-        self.side.ext_load(mem::ExtTiming { addr, k, w, at }, bus) as u32
+        let t = mem::ExtTiming { addr, k, w, at };
+        self.at_cycle(acc, |s| s.side.ext_load(t, bus)) as u32
     }
 
     // TRLC-LINKS: REQ-SIM-002
@@ -2315,10 +2349,11 @@ impl Sharc {
     fn ext_write(&mut self, at: ExtAt, v: u32, bus: &mut dyn mem::SharcBus) {
         let (addr, w) = (at.addr, mem::Width::W32);
         self.side.mem_writes += 1;
-        let at = self.side.time_of(self.side.cycles + at.acc) + self.side.ext_ps;
+        let acc = at.acc;
+        let at = self.side.time_of(self.side.cycles + acc) + self.side.ext_ps;
         let k = mem::ExtAccess::Write;
-        self.side
-            .ext_store(mem::ExtTiming { addr, k, w, at }, v as u64, bus);
+        let t = mem::ExtTiming { addr, k, w, at };
+        self.at_cycle(acc, |s| s.side.ext_store(t, v as u64, bus));
     }
 
     // TRLC-LINKS: REQ-SIM-002

@@ -3,6 +3,7 @@
 //! block and JIT tiers, and the bytes a snapshot saves them to.
 mod common;
 use common::*;
+use sharc::mem::Width;
 use sharc::{NullBus, Sharc, Stop, Ureg};
 use sharc_isa::compute::AluOp;
 use sharc_isa::{Cond, Op};
@@ -90,6 +91,106 @@ fn a_compiled_loop_that_writes_code_is_noticed() {
         assert_eq!((stop.reason, fx(&s, 5)), (Stop::Idle, 0x22), "{slow} {jit}");
         assert!(!jit || s.stats.jit > 0, "{:?}", s.stats);
     }
+}
+
+// TRLC-LINKS: REQ-SIM-002
+/// A word kept for a loop that has ended does not stand in for the next loop's: the store in the
+/// second loop rewrites an instruction that is the same number of instructions away.
+#[test]
+fn a_loop_just_left_keeps_no_word_of_the_next() {
+    let (old, new) = (
+        comp(alu(AluOp::Add, [7, 7, 8])),
+        comp(alu(AluOp::Add, [6, 6, 8])),
+    );
+    let second = CODE + 6;
+    let prog = [
+        li(Ureg::r(8), 1),
+        li(Ureg::r(9), 0),
+        do_lce(1, 1),
+        abs_move(PM_WRITE, Ureg::PX, CODE + 3),
+        do_lce(1, 3),
+        abs_move(PM_WRITE, Ureg::PX, second),
+        old,
+        nop(),
+        idle(),
+    ];
+    for tier in TIERS {
+        let s = run_tier(&prog, tier, new);
+        assert_eq!((fx(&s, 7), fx(&s, 6)), (1, 0), "{tier:?}");
+    }
+}
+
+// TRLC-LINKS: REQ-SIM-002
+/// VISA: a store makes the next instruction a longer one; the pipeline goes on at the addresses
+/// of the short one it has fetched, and a second store reaches the one after it too late.
+#[test]
+fn a_store_that_changes_an_instructions_size_leaves_the_fetched_ones() {
+    const BASE: u32 = 0x12_4000;
+    const STORE16: u32 = 0x9030; // DM(I0, M0) = R0
+    const NOP32: u32 = 0x0180;
+    let inc = |r| {
+        let op = sharc_isa::compute::ShortCompute {
+            op: 5,
+            rn: r,
+            rx: r,
+        };
+        let w = insn(
+            sharc_isa::FormId::T2c,
+            (T, Op::Short(op)),
+            ([None, None], sharc_isa::Kind::Plain),
+        );
+        u32::try_from(w >> 32).unwrap()
+    };
+    let long = |w: u64| [32, 16, 0].map(|b| u32::try_from(w >> b & 0xFFFF).unwrap());
+    let mut words = Vec::new();
+    words.extend(long(do_lce(1, 17)));
+    words.extend(long(abs_move(DM_WRITE, Ureg::r(3), BASE + 6)));
+    words.extend([STORE16, inc(1)]);
+    (0..4).for_each(|_| words.extend(long(nop())));
+    words.extend(long(idle()));
+    for (slow, jit) in TIERS {
+        let mut s = machine(&[]);
+        for (a, w) in (BASE..).zip(&words) {
+            s.side.mem.write(a, Width::W16, u64::from(*w)).unwrap();
+        }
+        s.core.pc = BASE;
+        s.core.pe[0].r[3] = u64::from(NOP32) << 8;
+        s.core.pe[0].r[0] = u64::from(inc(2)) << 8;
+        s.core.dag.i[0] = BASE + 7;
+        s.core.dag.m[0] = 0;
+        (s.slow_only, s.jit) = (slow, jit);
+        let stop = s.run(&mut NullBus, 200, None);
+        assert_eq!(
+            (stop.reason, fx(&s, 1), fx(&s, 2)),
+            (Stop::Idle, 1, 0),
+            "{slow} {jit}"
+        );
+    }
+}
+
+// TRLC-LINKS: REQ-SIM-002
+/// IDLE keeps the next three words in the order of their addresses, and the one a store in the
+/// loop has rewritten since as it was fetched.
+#[test]
+fn idle_keeps_what_the_loop_has_fetched() {
+    let old = comp(alu(AluOp::Add, [7, 7, 8]));
+    let prog = [
+        do_lce(2, 6),
+        abs_move(PM_WRITE, Ureg::PX, CODE + 3),
+        idle(),
+        old,
+        nop(),
+        nop(),
+        nop(),
+    ];
+    let mut s = machine(&prog);
+    s.core.px = comp(alu(AluOp::Add, [6, 6, 8])) << 16;
+    for _ in 0..3 {
+        s.step(&mut NullBus).unwrap();
+    }
+    let kept: Vec<_> = s.core.prefetch.iter().map(|p| (p.addr, p.word)).collect();
+    let want = [(CODE + 3, old), (CODE + 4, nop()), (CODE + 5, nop())];
+    assert_eq!(kept, want);
 }
 
 // TRLC-LINKS: REQ-SIM-002

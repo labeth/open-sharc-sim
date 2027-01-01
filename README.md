@@ -32,7 +32,7 @@ loops, branch costs), but they are a model, not a measurement of silicon.
 
 ## What you can do with it
 
-- **Run and debug a program** with `sharc-dbg`, on both chips: breakpoints, stepping,
+- **Run and debug a program** with `sharc-dbg`, on each of these chips: breakpoints, stepping,
   registers, memory, disassembly, backtraces.
 - **Debug from an editor**: `sharc-dbg --dap-stdio` speaks the Debug Adapter Protocol (VS Code
   and others), and the core has a GDB remote stub.

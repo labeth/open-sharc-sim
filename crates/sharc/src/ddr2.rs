@@ -228,7 +228,7 @@ impl ExtMem for SdramX16 {
         } else {
             Ddr2X16::span(addr, Width::W48)
         };
-        let allowed = addr < self.fetch_limit && (self.has_visa || !visa);
+        let allowed = (0x0020_0000..self.fetch_limit).contains(&addr) && (self.has_visa || !visa);
         if !allowed || !self.populated(units) {
             return None;
         }

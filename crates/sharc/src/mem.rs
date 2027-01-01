@@ -258,6 +258,62 @@ pub fn locate(addr: u32, w: Width, plus: bool) -> Option<Loc> {
     )
 }
 
+// TRLC-LINKS: REQ-SIM-009
+/// The 16-bit units one access of width `w` takes up.
+pub(crate) const fn shorts(w: Width) -> usize {
+    match w {
+        Width::W16 => 1,
+        Width::W32 => 2,
+        Width::W48 => 3,
+        Width::W64 => 4,
+    }
+}
+
+/// The memory a stretch of code takes up, in 16-bit units of an internal block or of the
+/// external memory.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CodeSpan {
+    block: usize,
+    first: usize,
+    end: usize,
+}
+
+impl CodeSpan {
+    /// Stands for the external memory where internal memory has its block number.
+    const EXTERNAL: usize = usize::MAX;
+
+    // TRLC-LINKS: REQ-SIM-002
+    /// The units of the access of width `w` at `addr`: block, first unit, count.
+    fn units(addr: u32, w: Width, chip: Chip) -> Option<Loc> {
+        if space(addr) != Space::Ext {
+            return locate_for(addr, w, chip);
+        }
+        let k = shorts(w);
+        Some((Self::EXTERNAL, k * addr as usize, k))
+    }
+
+    // TRLC-LINKS: REQ-SIM-002
+    /// The instructions from `range.0` to `range.1` (an instruction has at most three units).
+    pub(crate) fn new(range: (u32, u32), visa: bool, chip: Chip) -> Option<CodeSpan> {
+        let w = if visa { Width::W16 } else { Width::W48 };
+        let (block, first, _) = Self::units(range.0, w, chip)?;
+        let last = Self::units(range.1, w, chip)?;
+        Some(CodeSpan {
+            block,
+            first,
+            end: last.1 + 3,
+        })
+    }
+
+    // TRLC-LINKS: REQ-SIM-002
+    /// Whether a store at `addr` can write to the code; the implicit one of PEy in SIMD ends at
+    /// most four units after it.
+    pub(crate) fn reached(&self, addr: u32, w: Width, chip: Chip) -> bool {
+        Self::units(addr, w, chip)
+            .is_some_and(|(b, s, n)| b == self.block && s + n + 4 > self.first && s < self.end)
+    }
+}
+
 impl InternalMem {
     // TRLC-LINKS: REQ-SIM-002
     /// The region of a short location in this memory's chip map.

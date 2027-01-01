@@ -12,13 +12,24 @@ const EXT: u32 = 0x20_0000;
 /// A bus whose memory controller lets `allowed` accesses pass and then refuses them.
 struct Gate {
     allowed: u32,
+    /// The address and the core's cycle of each access asked for.
+    asked: Vec<(u32, u64)>,
+}
+impl Gate {
+    fn new(allowed: u32) -> Self {
+        Gate {
+            allowed,
+            asked: Vec::new(),
+        }
+    }
 }
 impl SharcBus for Gate {
     fn iop_read(&mut self, _a: u32, _s: &mut CoreSide) -> u32 {
         0
     }
     fn iop_write(&mut self, _a: u32, _v: u32, _s: &mut CoreSide) {}
-    fn ext_enabled(&mut self, _a: u32, _w: bool, _s: &mut CoreSide) -> bool {
+    fn ext_enabled(&mut self, a: u32, _w: bool, s: &mut CoreSide) -> bool {
+        self.asked.push((a, s.cycles));
         let open = self.allowed > 0;
         self.allowed = self.allowed.saturating_sub(1);
         open
@@ -44,29 +55,36 @@ fn ext_machine(chip: Chip, m: Box<dyn ExtMem>) -> Sharc {
 
 // TRLC-LINKS: REQ-SIM-002, REQ-SIM-010
 /// A fetch the controller refuses halts the core at the same instruction, cycle and registers
-/// in the reference and the block tier.
+/// in the reference and the block tier, which ask it the same at the same time.
 #[test]
 fn a_closed_controller_stops_the_fetch_in_both_tiers() {
     let prog: Vec<u64> = (0..6)
         .map(|k| li(Ureg::r(k), 0x100 + u32::from(k)))
+        .chain([
+            li(Ureg::r(6), 7),
+            abs_move(DM_WRITE, Ureg::r(6), EXT + 0x100),
+            abs_move(DM_READ, Ureg::r(5), EXT + 0x100),
+        ])
         .collect();
-    for allowed in 0..6 {
+    for allowed in 0..12 {
         let run = |slow| {
             let mut d = Ddr2X16::default();
             store_isa(&mut d, &prog);
             let mut s = ext_machine(Chip::Adsp21469, Box::new(d));
             s.slow_only = slow;
-            let stop = s.run(&mut Gate { allowed }, 100, None);
+            let mut gate = Gate::new(allowed);
+            let stop = s.run(&mut gate, 100, None);
             assert!(matches!(stop.reason, Stop::Halt(_)), "{stop:?}");
             (
                 s.core.insns,
                 s.core.pc,
                 s.side.cycles,
+                gate.asked,
                 [0, 1, 2, 3, 4, 5].map(|r| fx(&s, r)),
             )
         };
         let exact = run(true);
-        assert_eq!(exact.0, u64::from(allowed));
+        assert!(allowed > 7 || exact.0 == u64::from(allowed));
         assert_eq!(run(false), exact, "allowed={allowed}");
     }
 }
@@ -93,6 +111,7 @@ fn sdram_serves_isa_and_visa_from_bank_0() {
         (m.fetch(0x860_0000, true), m.fetch(0x2CA_AAAB, false)),
         (None, None)
     );
+    assert_eq!(m.fetch(0x1F_FFFF, false), None);
     let mut old = SdramX16::for_chip(Chip::Adsp21371);
     assert_eq!(old.fetch(0x60_0000, true), None);
 }
@@ -108,13 +127,13 @@ fn sdram_code_runs_in_blocks_and_is_read_again_when_written() {
         let mut s = ext_machine(Chip::Adsp21489, Box::new(m));
         s.slow_only = slow;
         s.breakpoints.insert(EXT + 2);
-        let _ = s.run(&mut Gate { allowed: 99 }, 100, None);
+        let _ = s.run(&mut Gate::new(99), 100, None);
         assert_eq!(fx(&s, 1), 5);
         assert_eq!(s.stats.block > 0, !slow, "{:?}", s.stats);
         store_isa(&mut **s.side.ext.as_mut().unwrap(), &[li(Ureg::r(1), 6)]);
         s.core.icache.flush();
         s.core.pc = EXT;
-        let _ = s.run(&mut Gate { allowed: 99 }, 100, None);
+        let _ = s.run(&mut Gate::new(99), 100, None);
         assert_eq!(fx(&s, 1), 6, "slow={slow}");
     }
 }

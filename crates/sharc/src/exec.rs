@@ -215,6 +215,9 @@ pub struct Sharc {
     poll_epoch: u64,
     /// Instructions that read a time-counting register (`reads_clock`) so far.
     clock_reads: u64,
+    /// The external fetch the block tier was refused, by address and cycle: the bus is not asked
+    /// again for it.
+    fetch_refused: Option<(u32, u64)>,
     /// JIT compiler and code memory (created on first use).
     jitc: Option<Box<crate::jit::Jit>>,
     /// The latest trace events (while a trace hook is attached), for `Sharc::trace_skipped`:
@@ -262,6 +265,7 @@ impl Clone for Sharc {
             poll_stable: [None; POLL_READS],
             poll_epoch: 0,
             clock_reads: 0,
+            fetch_refused: None,
             jitc: None,
             journal: Default::default(),
             jbase: 0,
@@ -1047,6 +1051,7 @@ impl Sharc {
             poll_stable: [None; POLL_READS],
             poll_epoch: 0,
             clock_reads: 0,
+            fetch_refused: None,
             jitc: None,
             journal: Default::default(),
             jbase: 0,
@@ -2243,7 +2248,8 @@ impl Sharc {
     // TRLC-LINKS: REQ-SIM-002
     /// The external instruction word at `pc`, timed by the bus.
     fn ext_fetch_word(&mut self, pc: u32, visa: bool, bus: &mut dyn SharcBus) -> Option<u64> {
-        if !bus.ext_enabled(pc, false, &mut self.side) {
+        let refused = self.fetch_refused.take() == Some((pc, self.side.cycles));
+        if refused || !bus.ext_enabled(pc, false, &mut self.side) {
             return None;
         }
         let at = self.side.now() + self.side.ext_ps;
@@ -2418,10 +2424,7 @@ impl Sharc {
         if !self.core.keeps_loop_words() {
             return self.prefetch_idle_word(pc);
         }
-        let hit = self.core.prefetch.iter().find_map(|p| match p.kind {
-            PrefetchKind::Loop { at, visa } if at == now && p.addr == pc => Some((p.word, visa)),
-            _ => None,
-        });
+        let hit = self.core.loop_word(now, pc);
         self.core
             .prefetch
             .retain(|p| matches!(p.kind, PrefetchKind::Loop { at, .. } if at >= now));
@@ -2430,7 +2433,8 @@ impl Sharc {
 
     // TRLC-LINKS: REQ-SIM-002
     fn prefetch_idle_word(&mut self, pc: u32) -> Option<(u64, bool)> {
-        while let Some(p) = self.core.prefetch.pop() {
+        while !self.core.prefetch.is_empty() {
+            let p = self.core.prefetch.remove(0);
             if pc == p.addr {
                 return Some((p.word, p.kind == PrefetchKind::Visa));
             }
@@ -3003,13 +3007,16 @@ impl Sharc {
     // TRLC-LINKS: REQ-SIM-002
     /// IDLE: the sequencer has fetched the next instructions before suspending (PGR table
     /// 4-12); a delay slot after IDLE executes the word fetched then (loader manual 5-31: the
-    /// IVT DMA overwrites the kernel while it idles).
+    /// IVT DMA overwrites the kernel while it idles). A word a loop has fetched before a store
+    /// rewrote it stays the one fetched.
     fn exec_idle(&mut self, seq: u32, bus: &mut dyn SharcBus) {
         self.core.idle = true;
-        self.core.prefetch.clear();
+        let now = self.core.insns;
+        let mut words = Vec::with_capacity(3);
         let mut a = seq;
-        for _ in 0..3 {
-            let Ok((w, v)) = self.fetch(a, bus) else {
+        for at in now + 1..=now + 3 {
+            let fetched = self.core.loop_word(at, a);
+            let Some((w, v)) = fetched.or_else(|| self.fetch(a, bus).ok()) else {
                 break;
             };
             let n = if v {
@@ -3022,14 +3029,14 @@ impl Sharc {
             } else {
                 PrefetchKind::Isa
             };
-            self.core.prefetch.push(Prefetch {
+            words.push(Prefetch {
                 addr: a,
                 word: w,
                 kind,
             });
             a += n;
         }
-        self.core.prefetch.reverse();
+        self.core.prefetch = words;
     }
 
     // TRLC-LINKS: REQ-SIM-002
@@ -4000,28 +4007,19 @@ impl Sharc {
     // TRLC-LINKS: REQ-SIM-002
     /// Whether the store `a` can reach the code of the innermost loop it is in (classic SHARC).
     fn stores_in_loop(&self, a: &MoveAccess) -> bool {
-        let Some(l) = self.core.loop_top().filter(|_| self.plus.is_none()) else {
+        let Some(code) = self.loop_code().filter(|_| self.plus.is_none()) else {
             return false;
         };
-        let (top, end) = (self.core.pcstk_top() & 0xFF_FFFF, l.end());
-        if !(top..=end).contains(&self.core.pc) {
-            return false;
-        }
-        let code = mem::space(top);
-        if code == Space::Ext {
-            return a.sp == Space::Ext;
-        }
-        let w = if code == Space::Sw {
-            Width::W16
-        } else {
-            Width::W48
-        };
-        let at = |addr, w| mem::locate_for(addr, w, self.chip());
-        let (Some(first), Some(last), Some(s)) = (at(top, w), at(end, w), at(a.addr, a.w)) else {
-            return false;
-        };
-        // the implicit PEy store ends at most four shorts after the explicit one
-        s.0 == first.0 && s.1 + s.2 + 4 > first.1 && s.1 < last.1 + 3
+        let inside = |r: (u32, u32)| (r.0..=r.1).contains(&self.core.pc);
+        self.loop_range().is_some_and(inside) && code.reached(a.addr, a.w, self.chip())
+    }
+
+    // TRLC-LINKS: REQ-SIM-002
+    /// The memory that holds the code of the innermost loop.
+    pub(super) fn loop_code(&self) -> Option<mem::CodeSpan> {
+        let (top, end) = self.loop_range()?;
+        let visa = mem::space(top) == Space::Sw || self.ext_is_visa(top);
+        mem::CodeSpan::new((top, end), visa, self.chip())
     }
 
     // TRLC-LINKS: REQ-SIM-002
@@ -4029,18 +4027,18 @@ impl Sharc {
     /// far as they are in the innermost loop (PGR 4-58; EE-345 listing 7 relies on it). A loop that ends before
     /// them fetches other addresses, and their entries go unused.
     fn loop_fetches(&mut self, pc: u32) -> Vec<Prefetch> {
-        let (top, end) = (
-            self.core.pcstk_top() & 0xFF_FFFF,
-            self.core.loop_top().map_or(pc, |l| l.end()),
-        );
+        let Some((top, end)) = self.loop_range() else {
+            return Vec::new();
+        };
         let mut out = Vec::with_capacity(3);
         let mut addr = pc;
         for k in 0..4 {
-            let Some((word, visa)) = self.code_word(addr) else {
+            let at = self.core.insns + k;
+            let fetched = self.core.loop_word(at, addr);
+            let Some((word, visa)) = fetched.or_else(|| self.code_word(addr)) else {
                 break;
             };
             if k > 0 {
-                let at = self.core.insns + k;
                 out.push(Prefetch {
                     addr,
                     word,
@@ -4065,7 +4063,7 @@ impl Sharc {
     fn write_move_slot(&mut self, wr: MemWrite, bus: &mut dyn SharcBus) -> Result<(), MemErr> {
         let r = self.core.mem_write(wr, &mut self.side, bus);
         if let Err(MemErr::Fault(f)) = r {
-            if self.core.runs_loop_word()
+            if self.core.loop_word(self.core.insns, self.core.pc).is_some()
                 && wr.addr == self.core.pc
                 && matches!(f.region, mem::Region::Rom | mem::Region::Reserved)
             {

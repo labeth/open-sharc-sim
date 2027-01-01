@@ -547,17 +547,20 @@ impl Core {
         )
     }
     // TRLC-LINKS: REQ-SIM-002
-    /// Keep `p`, unless the word for the same instruction was fetched before an earlier store.
+    /// Keep `p`, unless a word fetched for the same instruction before an earlier store is kept.
     pub(crate) fn keep_loop_word(&mut self, p: Prefetch) {
-        if !self.prefetch.iter().any(|q| q.kind == p.kind) {
+        let same = |q: &Prefetch| q.addr == p.addr && q.kind == p.kind;
+        if !self.prefetch.iter().any(same) {
             self.prefetch.push(p);
         }
     }
     // TRLC-LINKS: REQ-SIM-002
-    /// Whether the instruction at `pc` runs as fetched before a store rewrote it.
-    pub(crate) fn runs_loop_word(&self) -> bool {
-        self.prefetch.iter().any(|p| {
-            p.addr == self.pc && matches!(p.kind, PrefetchKind::Loop { at, .. } if at == self.insns)
+    /// The word (and whether it is VISA) kept for the instruction at `pc` that executes as
+    /// number `n` (`Core::insns`).
+    pub(crate) fn loop_word(&self, n: u64, pc: u32) -> Option<(u64, bool)> {
+        self.prefetch.iter().find_map(|p| match p.kind {
+            PrefetchKind::Loop { at, visa } if at == n && p.addr == pc => Some((p.word, visa)),
+            _ => None,
         })
     }
     // TRLC-LINKS: REQ-SIM-002
