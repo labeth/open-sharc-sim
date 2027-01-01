@@ -119,7 +119,7 @@ sharc-dbg --exact -mcpu=adsp-21371 --spi-boot app.ldr --spi-hz 20000000
 ```
 
 The CCES DXE importer (`crates/sharc/src/elf/dxe.rs`) accepts linked ELF32 DXEs for any
-chip described in `sharc-chip` with unambiguous PM/DM storage and internal loads. The
+classic chip described in `sharc-chip` with unambiguous PM/DM storage and internal loads. The
 processor-specific `AnonADI` and `segmentInfo` record layouts and big-endian payload
 strides were observed with Analog Devices CCES 2.12.1 (not in a public manual, not
 confirmed on hardware; see `docs/open-questions.md` `#dxe`). It imports symbols, not CCES
@@ -196,9 +196,9 @@ should be run again.
   PEx word was written; by PGR 2-13, 6-4 and PRM 7-4 the shared DAG register's pre-modify
   value is also written to PEy's implicit slot (suppressed by long-word accesses and SHARC+
   IMDW blocks). Fixed in every execution tier.
-- **Self-rewriting loop-end instructions (`FINAL_INIT` SPI boot).** Previously a loop-end
-  instruction that overwrote itself took effect on the very next pass instead of draining the
-  three already-fetched instructions in the classic 5-stage pipeline (PGR 4-58, Loader Manual
+- **Loops that rewrite themselves (`FINAL_INIT` SPI boot).** Previously an instruction that a
+  store in its loop overwrote took effect at once, even if it was one of the three that the
+  classic 5-stage pipeline has fetched already (PGR 4-58, Loader Manual
   5-30..5-32, EE-345 listing 7), and clearing `SYSCTL.IMDW0` inside `FINAL_INIT` halted on
   internal ROM/reserved space. Fixed in every execution tier.
 

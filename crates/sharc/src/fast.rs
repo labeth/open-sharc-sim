@@ -945,7 +945,7 @@ impl Sharc {
     // TRLC-LINKS: REQ-SIM-002
     /// The instruction word at `pc` without timing or side effects: internal ISA or VISA, or
     /// external code when the device tracks code writes. (word, VISA).
-    fn code_word(&mut self, pc: u32) -> Option<(u64, bool)> {
+    pub(super) fn code_word(&mut self, pc: u32) -> Option<(u64, bool)> {
         match mem::space(pc) {
             Space::Nw => self.side.mem.read48(pc).ok().map(|w| (w, false)),
             Space::Sw if self.chip().spec().isa.has_visa => {
@@ -1683,6 +1683,12 @@ impl Sharc {
     /// block's word (false: a stale cached word, the general path runs it); a miss is timed
     /// at the start of the instruction.
     fn block_fetch(&mut self, u: &Uop, acc: u64, bus: &mut dyn mem::SharcBus) -> bool {
+        let caches = self.core.eff_mode2() & (M2::CADIS | M2::EXTCADIS) == 0;
+        let fetches = !(caches && self.core.icache.contains(u.pc));
+        // the controller refuses the fetch: the general path halts as the reference tier does
+        if fetches && !bus.ext_enabled(u.pc, false, &mut self.side) {
+            return false;
+        }
         let Some(miss) = self.block_icache(u) else {
             return false;
         };

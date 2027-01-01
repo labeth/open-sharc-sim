@@ -272,6 +272,14 @@ pub(crate) enum Ev {
     Dir,
 }
 
+// TRLC-LINKS: REQ-SIM-008
+/// Whether an appendix B owner note such as `"ADSP-2147x/2148x watchdog"` names `family`.
+fn names_family(note: &str, family: &str) -> bool {
+    family
+        .strip_prefix("ADSP-")
+        .is_some_and(|digits| note.contains(digits))
+}
+
 /// The peripheral side of one ADSP-2146x.
 #[derive(Clone)]
 #[cfg_attr(feature = "snapshot", derive(serde::Serialize, serde::Deserialize))]
@@ -484,11 +492,13 @@ impl Adsp2146x {
         if spec.periph.has_link_ports {
             p.lp_init();
         }
-        p.acc_init();
+        if spec.periph.has_accelerators {
+            p.acc_init();
+            p.fft_init();
+        }
         p.asrc_init();
         p.idp_init();
         p.spdif_init();
-        p.fft_init();
         p.pwm_init();
         p.appb_fill();
     }
@@ -500,10 +510,23 @@ impl Adsp2146x {
         if !matches!(spec.ext_mem.kind, ExtMemKind::Ddr2) && is_ddr2_reg_name(name) {
             return Some("ADSP-2146x");
         }
-        if !spec.periph.has_link_ports && (0x4C00..=0x4C3F).contains(&addr) {
-            return Some("ADSP-2146x");
-        }
-        (!spec.clock.has_pmctl1 && name == "PMCTL1").then_some("ADSP-214xx")
+        let pmctl1 = name == "PMCTL1";
+        // (the block is on this chip, the register is the block's, the block's owners)
+        let blocks = [
+            (
+                spec.periph.has_link_ports,
+                (0x4C00..=0x4C3F).contains(&addr),
+                "ADSP-2146x",
+            ),
+            (
+                spec.periph.has_accelerators,
+                (0x5000..=0x53FF).contains(&addr),
+                "ADSP-214xx",
+            ),
+            (spec.clock.has_pmctl1, pmctl1, "ADSP-214xx"),
+        ];
+        let absent = blocks.iter().find(|b| !b.0 && b.1)?;
+        Some(absent.2)
     }
 
     // TRLC-LINKS: REQ-SIM-008
@@ -518,7 +541,7 @@ impl Adsp2146x {
                 self.foreign.insert(addr, (name, owner));
                 continue;
             }
-            if !other.is_empty() {
+            if !other.is_empty() && !names_family(other, self.spec().family) {
                 self.foreign.insert(addr, (name, other));
             } else {
                 self.r.stub((addr, name), rst, 0xFFFF_FFFF);

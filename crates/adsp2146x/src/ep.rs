@@ -1337,12 +1337,15 @@ impl Adsp2146x {
     }
 
     // TRLC-LINKS: REQ-SIM-008
-    /// AMICTLx: FLSH self-clearing; BW is reserved when `ami_width_mask == 0`.
+    /// AMICTLx: FLSH self-clearing; the widths outside `ami_width_mask` are reserved.
     fn amictl_write(&mut self, i: usize, v: u32) {
         self.r.store(i, v & !(1 << 17));
-        if self.spec().ext_mem.ami_width_mask == 0 && (v >> 1) & 3 != 0 {
+        let widths = self.spec().ext_mem.ami_width_mask;
+        if v & 6 & !widths != 0 {
+            let most = if widths == 0 { 8 } else { 16 };
             self.info(format!(
-                "AMICTL.BW set: reserved on {} (8-bit bus only)",
+                "AMICTL.BW = {}: reserved on {} (bus of at most {most} bits)",
+                (v >> 1) & 3,
                 self.spec().part_name
             ));
         }

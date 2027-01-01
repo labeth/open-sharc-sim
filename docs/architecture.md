@@ -6,7 +6,7 @@
 - `sharc-chip`: the single data-driven description (`Chip`, `ChipSpec`) of every simulated SHARC
   processor — internal SRAM/ROM blocks, IVT bases, ISA and condition-code differences, PLL/clock
   tables, external memory controller parameters, peripheral presence/masks and boot modes — each
-  value citing its public manual. Adding a further ADSP-213xx or ADSP-214xx part requires one
+  value citing its public manual, or the open question where the manual does not settle it. Adding a further ADSP-213xx or ADSP-214xx part requires one
   new `Chip` variant, one `ChipSpec` table entry in `crates/sharc-chip/src/specs.rs`, and tests.
 - `sharc`: one SHARC core with its internal memory, driven by `ChipSpec`. The core reaches
   everything outside itself through the `SharcBus` trait (IOP space, external memory, DMA,

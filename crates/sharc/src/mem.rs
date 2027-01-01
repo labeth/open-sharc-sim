@@ -515,7 +515,9 @@ pub trait ExtMem: Send {
     }
 }
 
-/// Save the installed memory type and its contents; unknown devices are absent.
+/// Save the installed memory type and its contents; unknown devices are absent. `Absent` and
+/// `Ddr2` are saved to the bytes of an `Option<Ddr2X16>`, the form before there was an SDRAM: an
+/// older snapshot loads, and an older reader refuses an SDRAM instead of misreading it.
 #[cfg(feature = "snapshot")]
 pub(crate) mod ext_ser {
     use super::ExtMem;
@@ -523,6 +525,7 @@ pub(crate) mod ext_ser {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     #[derive(Serialize, Deserialize)]
     enum Device<D, S> {
+        Absent,
         Ddr2(D),
         Sdram(S),
     }
@@ -533,19 +536,17 @@ pub(crate) mod ext_ser {
                 .map(Device::Ddr2)
                 .or_else(|| a.downcast_ref::<SdramX16>().map(Device::Sdram))
         });
-        d.serialize(s)
+        d.unwrap_or(Device::Absent).serialize(s)
     }
     // TRLC-LINKS: REQ-SIM-002
     pub fn deserialize<'de, D: Deserializer<'de>>(
         d: D,
     ) -> Result<Option<Box<dyn ExtMem>>, D::Error> {
-        let v: Option<Device<Ddr2X16, SdramX16>> = Option::deserialize(d)?;
-        Ok(v.map(|x| -> Box<dyn ExtMem> {
-            match x {
-                Device::Ddr2(m) => Box::new(m),
-                Device::Sdram(m) => Box::new(m),
-            }
-        }))
+        Ok(match Device::<Ddr2X16, SdramX16>::deserialize(d)? {
+            Device::Absent => None,
+            Device::Ddr2(m) => Some(Box::new(m)),
+            Device::Sdram(m) => Some(Box::new(m)),
+        })
     }
 }
 

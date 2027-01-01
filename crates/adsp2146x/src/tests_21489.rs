@@ -156,3 +156,39 @@ fn spi_slave_boot_presets_and_transfer_use_21489_ivt() {
     let t = chip(4); // no link-port boot on 21489 (DS table 10)
     assert!(t.p.reg_addr("LCTL0").is_none());
 }
+
+/// What the chip reports when register `addr` is read.
+fn report_of_read(t: &mut T, addr: u32) -> String {
+    t.p.take_log();
+    t.rd(addr);
+    let log = t.p.take_log();
+    log.iter().map(|e| format!("{e:?}")).collect()
+}
+
+// TRLC-LINKS: REQ-SIM-008
+/// A register the manual gives to the ADSP-2147x/2148x (the watchdog) is "unmodelled" here and
+/// "not present" on the ADSP-21469; an accelerator's is not present on the ADSP-21371.
+#[test]
+fn registers_of_the_own_family_are_not_called_absent() {
+    let at = |c| T::for_chip(c, Config::default());
+    assert!(report_of_read(&mut at(Chip::Adsp21489), 0x5400).contains("unmodelled"));
+    assert!(report_of_read(&mut at(Chip::Adsp21469), 0x5400).contains("not present"));
+    assert!(report_of_read(&mut at(Chip::Adsp21371), 0x5000).contains("not present"));
+    assert!(at(Chip::Adsp21489).p.reg_addr("FIRCTL1").is_some());
+}
+
+// TRLC-LINKS: REQ-SIM-008, REQ-SIM-012
+/// No link ports, no link port clock ratio: LCKR reads 0. The external bus is 8 or 16 bits wide.
+#[test]
+fn no_link_clock_and_a_16_bit_external_bus() {
+    let mut t = chip(3);
+    t.wr(0x2000, t.p.peek(0x2000).unwrap() | 3 << 21);
+    assert_eq!(t.rd(0x2000) >> 21 & 3, 0);
+    assert!(!t.p.clock_report().contains("LCKR"));
+    let amictl0 = t.p.reg_addr("AMICTL0").unwrap();
+    t.wr(amictl0, 1 << 1);
+    assert_eq!(t.rd(amictl0) >> 1 & 3, 1);
+    let mut old = T::new(Config::default());
+    old.wr(amictl0, 1 << 1);
+    assert_eq!(old.rd(amictl0) >> 1 & 3, 0);
+}

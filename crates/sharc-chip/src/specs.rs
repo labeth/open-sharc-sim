@@ -58,10 +58,18 @@ const SDRAM_21489: SdramSpec = SdramSpec {
     word_clocks_include_trp: true,
 };
 
+/// PICR codes that HWR table A-6 (214xx) leaves reserved: 0x11, 0x14, 0x16 and 0x1E.
+const PICR_RESERVED_214XX: u32 = 1 << 0x11 | 1 << 0x14 | 1 << 0x16 | 1 << 0x1E;
+/// PICR codes of the link ports, LP0 and LP1.
+const PICR_LINK_PORTS: u32 = 1 << 0x19 | 1 << 0x1A;
+/// `PMCTL.LCKR`, the link port clock ratio (214xx HWR A-10).
+const PMCTL_LCKR: u32 = 3 << 21;
+
 /// ADSP-21371 (DS-21371/21375 tables 3, 5, 6, 7; 2137x HWR rev 2.2; PGR rev 2.4).
 pub const ADSP_21371: ChipSpec = ChipSpec {
     chip: Chip::Adsp21371,
     part_name: "ADSP-21371",
+    family: "ADSP-2137x",
     mcpu_name: "adsp-2137x",
     elf_family: 3,
     dxe_cpu_name: Some("ADSP-21371"),
@@ -144,6 +152,7 @@ pub const ADSP_21371: ChipSpec = ChipSpec {
 pub const ADSP_21469: ChipSpec = ChipSpec {
     chip: Chip::Adsp21469,
     part_name: "ADSP-21469",
+    family: "ADSP-2146x",
     mcpu_name: "adsp-2146x",
     elf_family: 1,
     dxe_cpu_name: Some("ADSP-21469"),
@@ -173,7 +182,7 @@ pub const ADSP_21469: ChipSpec = ChipSpec {
         ivt_rom_pm: 0x8_0000,           // PGR 7-27
         ivt_ram_nw: 0x9_2000,           // 214xx HWR 24-25, DS-21469 table 3
         ext_lw_allowed: false,          // 214xx HWR 4-170
-        ext_fetch_limit: u32::MAX,      // DS-21469 table 5/6
+        ext_fetch_limit: 0x0100_0000,   // DS-21469 table 5: code runs from bank 0 only, to 0xFFFFFF
         ext_visa_base: Some(0x60_0000), // DS-21469 table 5
     },
     isa: IsaSpec {
@@ -212,8 +221,8 @@ pub const ADSP_21469: ChipSpec = ChipSpec {
         sport_has_spctln: true, // 214xx HWR app. B
         spi_ctl_exclude: 0,
         spi_dmac_exclude: 0,
-        spi_baud_mask: 0x03F0_FFFE, // 214xx HWR A-221..A-233
-        picr_sources: 0xFFFF_FFFF,  // 214xx HWR table A-6
+        spi_baud_mask: 0x03F0_FFFE,         // 214xx HWR A-221..A-233
+        picr_sources: !PICR_RESERVED_214XX, // 214xx HWR table A-6
     },
     boot: BootSpec {
         modes_mask: 0b0001_1111, // DS-21469 table 8: SPI slave/master, AMI, no boot, LP0
@@ -225,24 +234,35 @@ pub const ADSP_21469: ChipSpec = ChipSpec {
 pub const ADSP_21489: ChipSpec = ChipSpec {
     chip: Chip::Adsp21489,
     part_name: "ADSP-21489",
+    family: "ADSP-2148x",
     mcpu_name: "adsp-21489",
     elf_family: 4,
     dxe_cpu_name: Some("ADSP-21489"),
     core_gen: CoreGen::Classic,
-    mem: ADSP_21469.mem, // DS-2148x rev I table 5: same 5-Mbit SRAM and IVT as 21469
+    // DS-2148x tables 4 and 7: the 5-Mbit SRAM, IVT and instruction fetch ranges of the 21469
+    mem: ADSP_21469.mem,
     isa: ADSP_21469.isa,
     clock: ClockSpec {
         clk_cfg_pllm: [8, 32, 16, 6], // DS-2148x CLK_CFG pin table: 00 = 8:1
         epckr_halves: [4, 5, 6, 7, 8, 4, 4, 4], // 214xx HWR table A-3 (SDRAM supports 2.5/3.5)
+        // no link ports (DS-2148x table 2), so no link port clock ratio; that LCKR reads 0 is
+        // inferred from this, the manual's page does not say it (open question #lckr-2148x)
+        has_lckr: false,
+        pmctl_reset_extra: 0,
+        pmctl_write_mask: ADSP_21469.clock.pmctl_write_mask & !PMCTL_LCKR,
         ..ADSP_21469.clock
     },
     ext_mem: ExtMemSpec {
         kind: ExtMemKind::Sdram(SDRAM_21489),
+        // DS-2148x tables 2 and 11: a 16-bit external port (DATA15-0); 01 = 16 bits as on the
+        // 2137x (HWR A-22), the code is not confirmed for the 2148x (open question #ami-2148x)
+        ami_width_mask: 2,
         keep_epctl_on_run_reset: true, // 214xx HWR 24-4: running reset retains SDRAM banks
         ..ADSP_21469.ext_mem
     },
     periph: PeriphSpec {
-        has_link_ports: false, // DS-2148x table 7: no link ports
+        has_link_ports: false, // DS-2148x table 2: no link ports
+        picr_sources: ADSP_21469.periph.picr_sources & !PICR_LINK_PORTS,
         ..ADSP_21469.periph
     },
     boot: BootSpec {
@@ -255,6 +275,7 @@ pub const ADSP_21489: ChipSpec = ChipSpec {
 pub const ADSP_21569: ChipSpec = ChipSpec {
     chip: Chip::Adsp21569,
     part_name: "ADSP-21569",
+    family: "ADSP-2156x",
     mcpu_name: "adsp-2156x",
     elf_family: 2,
     dxe_cpu_name: None,

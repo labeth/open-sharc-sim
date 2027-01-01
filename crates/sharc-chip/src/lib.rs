@@ -184,7 +184,8 @@ pub struct ExtMemSpec {
     pub kind: ExtMemKind,
     /// Address span of each of the four external banks (MS0..MS3) in normal words.
     pub bank_window: u32,
-    /// Extra writable `AMICTLx` width bits (`BW16`/`BW32` = `0b110` on 2137x, 0 on 2146x/2148x).
+    /// Extra writable `AMICTLx` width bits (`BW16`/`BW32` = `0b110` on 2137x, `BW16` = `0b010` on
+    /// 2148x, 0 on 2146x: 8 bits only).
     pub ami_width_mask: u32,
     /// Whether `SYSCTL.MSEN` (bit 20) gates external banks MS2 and MS3 (2137x HWR A-5).
     pub msen_gates_ms23: bool,
@@ -233,6 +234,8 @@ pub struct ChipSpec {
     pub chip: Chip,
     /// Canonical part name (e.g. `"ADSP-21469"`).
     pub part_name: &'static str,
+    /// Family as the manuals name it in register lists (e.g. `"ADSP-2146x"`).
+    pub family: &'static str,
     /// Toolchain `-mcpu=` family/part name (e.g. `"adsp-2146x"`).
     pub mcpu_name: &'static str,
     /// ELF `e_flags` low-byte processor family code (`sharc-obj`).
@@ -277,13 +280,15 @@ impl Chip {
     }
 
     // TRLC-LINKS: REQ-SIM-002
-    /// Parse a `-mcpu=` family or part name (case-insensitive).
+    /// Parse a `-mcpu=` family or part name (case-insensitive). Parts of a family with less
+    /// memory than the described one are not accepted, as a program too large for them would
+    /// seem to run: ADSP-21375 (0.5 Mbit), ADSP-21483 and ADSP-21488 (3 Mbit, DS-2148x table 3),
+    /// and ADSP-21486 (no SDRAM, table 2).
     pub fn parse(s: &str) -> Option<Chip> {
         match s.to_ascii_lowercase().as_str() {
-            "adsp-2137x" | "adsp-21371" | "adsp-21375" => Some(Chip::Adsp21371),
+            "adsp-2137x" | "adsp-21371" => Some(Chip::Adsp21371),
             "adsp-2146x" | "adsp-21467" | "adsp-21469" => Some(Chip::Adsp21469),
-            "adsp-2148x" | "adsp-21483" | "adsp-21486" | "adsp-21487" | "adsp-21488"
-            | "adsp-21489" => Some(Chip::Adsp21489),
+            "adsp-2148x" | "adsp-21487" | "adsp-21489" => Some(Chip::Adsp21489),
             "adsp-2156x" | "adsp-21562" | "adsp-21563" | "adsp-21565" | "adsp-21566"
             | "adsp-21567" | "adsp-21569" => Some(Chip::Adsp21569),
             _ => None,
@@ -389,7 +394,15 @@ mod tests {
             }
         }
         assert_eq!(Chip::from_elf_flags(0), None);
-        assert_eq!(Chip::parse("adsp-99999"), None);
+        for other in [
+            "adsp-99999",
+            "adsp-21375",
+            "adsp-21483",
+            "adsp-21486",
+            "adsp-21488",
+        ] {
+            assert_eq!(Chip::parse(other), None, "{other}");
+        }
     }
 
     fn check_block(m: &MemMap, b: usize, blk: BlockMem) {
@@ -428,6 +441,18 @@ mod tests {
         let s489 = Chip::Adsp21489.spec();
         assert_eq!(s489.clock.clk_cfg_pllm[0], 8);
         assert!(!s489.boot.supports(4) && !s489.periph.has_link_ports);
+        assert!(!s489.clock.has_lckr && s489.clock.pmctl_write_mask & (3 << 21) == 0);
+        let has = |s: &ChipSpec, c: u8| s.periph.has_picr_source(c);
+        assert!(has(s469, 0x19) && has(s469, 0x1A) && !has(s489, 0x19) && !has(s489, 0x1A));
+        for code in [0x11, 0x14, 0x16, 0x1E] {
+            assert!(
+                !has(s469, code) && !has(s489, code),
+                "{code:#x} is reserved"
+            );
+        }
+        for s in [s469, s489] {
+            assert_eq!(s.mem.ext_fetch_limit, 0x0100_0000); // DS tables 5 and 7: bank 0 only
+        }
         assert!(matches!(s489.ext_mem.kind, ExtMemKind::Sdram(sd) if sd.timed_init));
 
         let s569 = Chip::Adsp21569.spec();

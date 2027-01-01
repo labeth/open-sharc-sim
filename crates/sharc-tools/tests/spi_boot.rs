@@ -89,7 +89,7 @@ fn build_final_init_stream(chip: Chip, user_insn: u64) -> Vec<u8> {
     kernel[..head.len()].copy_from_slice(&head);
     kernel[4] = 0x3973_2D80_2000; // R0=R0-R0, DM(I4,M5)=R9, PM(I12,M13)=R11
     let isr = assemble_pm48(&format!(".section .text\nJUMP {:#x};\n", ivt + 0x40));
-    kernel[0x20] = isr[0]; // P1I vector (offset 8 * 4 = 0x20)
+    kernel[0x30] = isr[0]; // P1I, the end of the boot DMA: vector 12, four instructions each
     let init = assemble_pm48(&format!(
         ".section .text
         R1 = 0x100200; DM(0x30024) = R1; NOP;

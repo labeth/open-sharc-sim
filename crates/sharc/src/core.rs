@@ -236,12 +236,27 @@ impl ICache {
     }
 }
 
-/// In-flight instructions surviving IDLE or a loop-end self-store.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// An instruction that is in the pipeline already: the word fetched at `addr`. Words fetched
+/// before an IDLE are saved to the bytes of `(addr, word, visa)`, the form before there was `Loop`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "snapshot", derive(serde::Serialize, serde::Deserialize))]
-pub enum Prefetch {
-    Idle(u32, u64, bool),
-    LoopStore { end: u32, word: u64, last: u64 },
+pub struct Prefetch {
+    pub addr: u32,
+    pub word: u64,
+    pub kind: PrefetchKind,
+}
+
+/// Why a fetched word is kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "snapshot", derive(serde::Serialize, serde::Deserialize))]
+pub enum PrefetchKind {
+    /// Fetched before an IDLE, 48-bit instruction.
+    Isa,
+    /// Fetched before an IDLE, VISA parcels.
+    Visa,
+    /// A store of the loop has rewritten it since; it executes as instruction number `at`
+    /// (`Core::insns`).
+    Loop { at: u64, visa: bool },
 }
 
 /// The SHARC core state.
@@ -519,6 +534,31 @@ impl Core {
     // TRLC-LINKS: REQ-SIM-002
     pub fn loop_top(&self) -> Option<LoopEntry> {
         self.lsp.checked_sub(1).map(|i| self.loops[i])
+    }
+    // TRLC-LINKS: REQ-SIM-002
+    /// Whether the kept words are those of a loop that rewrites itself (else of an IDLE).
+    pub(crate) fn keeps_loop_words(&self) -> bool {
+        matches!(
+            self.prefetch.first(),
+            Some(Prefetch {
+                kind: PrefetchKind::Loop { .. },
+                ..
+            })
+        )
+    }
+    // TRLC-LINKS: REQ-SIM-002
+    /// Keep `p`, unless the word for the same instruction was fetched before an earlier store.
+    pub(crate) fn keep_loop_word(&mut self, p: Prefetch) {
+        if !self.prefetch.iter().any(|q| q.kind == p.kind) {
+            self.prefetch.push(p);
+        }
+    }
+    // TRLC-LINKS: REQ-SIM-002
+    /// Whether the instruction at `pc` runs as fetched before a store rewrote it.
+    pub(crate) fn runs_loop_word(&self) -> bool {
+        self.prefetch.iter().any(|p| {
+            p.addr == self.pc && matches!(p.kind, PrefetchKind::Loop { at, .. } if at == self.insns)
+        })
     }
     // TRLC-LINKS: REQ-SIM-002
     /// Push the status stack, applying MMASK to MODE1 (PGR 4-14, 4-40).

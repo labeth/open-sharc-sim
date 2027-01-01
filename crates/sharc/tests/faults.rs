@@ -403,9 +403,10 @@ fn self_rewriting_loop_lengths_exact_and_fast() {
 
 // TRLC-LINKS: REQ-SIM-002
 /// Red on origin/main: a loop-end 32-bit NW store aliasing the instruction's own shorts in
-/// Block 2 must trigger `Prefetch::LoopStore` identically in exact, fast, and JIT tiers.
+/// Block 2 gives the same result in the exact and the fast tier, with the JIT allowed or not
+/// (a loop that rewrites itself is never compiled; `in_flight.rs` has one that is).
 #[test]
-fn self_rewriting_loop_32bit_alias_exact_fast_jit() {
+fn self_rewriting_loop_32bit_alias_in_every_mode() {
     let (base, end, alias_nw) = (0xC_000D, 0xC_0010, 0xC_0018);
     let prog = [
         li(Ureg::i(4), alias_nw),
@@ -533,7 +534,7 @@ fn clone_preserves_slow_only_tier() {
 }
 
 // TRLC-LINKS: REQ-SIM-002
-/// Clearing `IMDW2` during an in-flight `Prefetch::LoopStore` self-store in Block 2 must
+/// Clearing `IMDW2` while a self-store in Block 2 is in flight must
 /// honour 32-bit mode on Pass 3 (instead of forcing 48-bit and clobbering the patched code).
 #[test]
 fn loop_store_in_block2_honours_cleared_imdw2() {
@@ -567,7 +568,7 @@ fn loop_store_in_block2_honours_cleared_imdw2() {
 }
 
 // TRLC-LINKS: REQ-SIM-002
-/// A non-delayed jump flushes the 5-stage pipeline, including any active `Prefetch::LoopStore`.
+/// A non-delayed jump flushes the 5-stage pipeline, including the kept words of a rewritten loop.
 #[test]
 fn non_delayed_jump_flushes_loop_store_prefetch() {
     let inc = comp(alu(AluOp::Add, [7, 7, 8]));

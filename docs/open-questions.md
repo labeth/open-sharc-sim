@@ -282,6 +282,19 @@ question, then the model's choice.
     Initialization timing counts precharge, eight tRFC=tRAS+tRP refreshes and
     two load-mode clocks (4-32..4-42, A-33); extra controller overhead is not
     specified or calibrated. These choices are unverified on silicon.
+60. **#lckr-2148x Link port clock ratio on the ADSP-2148x**: `PMCTL.LCKR` (HWR A-10) divides the
+    link port clock, and these parts have no link ports (DS-2148x table 2). Model: the field is
+    not writable and reads 0. This is inferred; whether the silicon resets it to 10 as on the
+    ADSP-2146x is not known.
+61. **#ami-2148x AMI bus width on the ADSP-2148x**: the data sheet gives a 16-bit external port
+    (tables 2 and 11). Model: `AMICTL.BW` = 01 selects 16 bits, the code of the ADSP-2137x (HWR
+    A-22), and 10 is reserved; the code is not confirmed for the 2148x. Only the time of an access
+    depends on it.
+62. **#loop-rewrite Code rewritten while it is in the pipeline**: three instructions after the
+    executing one are fetched already (PGR 4-58), which the boot kernel's `FINAL_INIT` loop relies
+    on (loader manual 5-30..5-32, EE-345 listing 7). Model (classic SHARC): inside the innermost
+    loop, an instruction rewritten up to three places ahead runs as it was fetched; in straight
+    code, in an outer loop's body past the inner one and on the SHARC+ the new word acts at once.
 
 ## sharc
 

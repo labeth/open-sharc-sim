@@ -180,7 +180,7 @@ impl SdramX16 {
         Self {
             words,
             bank_window: spec.ext_mem.bank_window,
-            fetch_limit: spec.mem.ext_fetch_limit.min(spec.ext_mem.bank_window),
+            fetch_limit: spec.mem.ext_fetch_limit,
             has_visa: spec.isa.has_visa,
             storage: Ddr2X16::default(),
         }
@@ -197,7 +197,12 @@ impl SdramX16 {
         if !(0x0020_0000..0x1000_0000).contains(&addr) || w == Width::W64 {
             return false;
         }
-        let (first, count) = Ddr2X16::span(addr, w);
+        self.populated(Ddr2X16::span(addr, w))
+    }
+
+    // TRLC-LINKS: REQ-SIM-018
+    /// Whether the `count` units from `first` are all in populated memory of a bank window.
+    fn populated(&self, (first, count): (u32, u32)) -> bool {
         [first / 2, (first + count - 1) / 2]
             .into_iter()
             .all(|word| self.words.contains(&word) && (word & 0x03ff_ffff) < self.bank_window)
@@ -218,12 +223,24 @@ impl ExtMem for SdramX16 {
     }
     // TRLC-LINKS: REQ-SIM-018
     fn fetch(&mut self, addr: u32, visa: bool) -> Option<u64> {
-        let allowed = if visa {
-            self.has_visa
+        let units = if visa {
+            (addr, 3)
         } else {
-            addr < self.fetch_limit
+            Ddr2X16::span(addr, Width::W48)
         };
-        allowed.then(|| self.read(addr, if visa { Width::W16 } else { Width::W48 }))?
+        let allowed = addr < self.fetch_limit && (self.has_visa || !visa);
+        if !allowed || !self.populated(units) {
+            return None;
+        }
+        self.storage.fetch(addr, visa)
+    }
+    // TRLC-LINKS: REQ-SIM-018
+    fn code_gen(&self) -> Option<u64> {
+        self.storage.code_gen()
+    }
+    // TRLC-LINKS: REQ-SIM-018
+    fn mark_code(&mut self, addr: u32, visa: bool, size: u32) {
+        self.storage.mark_code(addr, visa, size);
     }
     // TRLC-LINKS: REQ-SIM-018
     #[cfg(feature = "snapshot")]

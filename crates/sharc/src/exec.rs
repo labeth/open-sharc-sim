@@ -12,7 +12,9 @@
 //! crate README for the list.
 
 use crate::alu::Mode;
-use crate::core::{Core, Delay, IsrFrame, LoopEntry, MemErr, Prefetch, RegW, Uv, Xfer};
+use crate::core::{
+    Core, Delay, IsrFrame, LoopEntry, MemErr, Prefetch, PrefetchKind, RegW, Uv, Xfer,
+};
 use crate::float::Rnd;
 use crate::mem::{self, CoreSide, MemWrite, SharcBus, Space, Width};
 use crate::pe::{self, PeWrites};
@@ -611,7 +613,9 @@ pub(crate) fn chip_accepts_insn(spec: &sharc_chip::ChipSpec, insn: &Insn) -> boo
     if !spec.isa.has_bit_fifo && uses_bit_fifo(&insn.op) {
         return false;
     }
-    !(spec.isa.cond14 == sharc_chip::Cond14::Unavailable && matches!(insn.cond.0, 14 | 30))
+    let uses14 = |c: Cond| matches!(c.0, 14 | 30);
+    let in_term = matches!(insn.kind, Kind::Do { term, .. } if uses14(term));
+    !(spec.isa.cond14 == sharc_chip::Cond14::Unavailable && (uses14(insn.cond) || in_term))
 }
 
 // TRLC-LINKS: REQ-SIM-002
@@ -2410,23 +2414,25 @@ impl Sharc {
 
     // TRLC-LINKS: REQ-SIM-002
     fn prefetch_word(&mut self, pc: u32) -> Option<(u64, bool)> {
-        if let Some(Prefetch::LoopStore { end, word, last }) = self.core.prefetch.first().copied() {
-            let stale =
-                self.core.insns > last || self.core.loop_top().is_none_or(|l| l.end() != end);
-            if stale {
-                self.core.prefetch.clear();
-                return None;
-            }
-            return (pc == end).then_some((word, false));
+        let now = self.core.insns;
+        if !self.core.keeps_loop_words() {
+            return self.prefetch_idle_word(pc);
         }
-        self.prefetch_idle_word(pc)
+        let hit = self.core.prefetch.iter().find_map(|p| match p.kind {
+            PrefetchKind::Loop { at, visa } if at == now && p.addr == pc => Some((p.word, visa)),
+            _ => None,
+        });
+        self.core
+            .prefetch
+            .retain(|p| matches!(p.kind, PrefetchKind::Loop { at, .. } if at >= now));
+        hit
     }
 
     // TRLC-LINKS: REQ-SIM-002
     fn prefetch_idle_word(&mut self, pc: u32) -> Option<(u64, bool)> {
-        while let Some(Prefetch::Idle(addr, word, visa)) = self.core.prefetch.pop() {
-            if pc == addr {
-                return Some((word, visa));
+        while let Some(p) = self.core.prefetch.pop() {
+            if pc == p.addr {
+                return Some((p.word, p.kind == PrefetchKind::Visa));
             }
         }
         None
@@ -3011,7 +3017,16 @@ impl Sharc {
             } else {
                 1
             };
-            self.core.prefetch.push(Prefetch::Idle(a, w, v));
+            let kind = if v {
+                PrefetchKind::Visa
+            } else {
+                PrefetchKind::Isa
+            };
+            self.core.prefetch.push(Prefetch {
+                addr: a,
+                word: w,
+                kind,
+            });
             a += n;
         }
         self.core.prefetch.reverse();
@@ -3943,15 +3958,11 @@ impl Sharc {
 
     // TRLC-LINKS: REQ-SIM-002
     /// An explicit store in PEx, and the implicit one of the complement (or shared DAG /
-    /// immediate) in PEy. Classic 5-stage self-rewriting loop ends preserve the already-fetched
-    /// word for the three instructions in flight (PGR 4-58, EE-345 listing 7).
+    /// immediate) in PEy. Instructions of the innermost loop that the classic 5-stage pipeline
+    /// has fetched already still execute as fetched (`loop_fetches`).
     fn move_store(&mut self, a: &MoveAccess, bus: &mut dyn SharcBus) -> Result<(), MemErr> {
         let mv = a.pm.mv;
-        let pc = self.core.pc;
-        let track = self.plus.is_none()
-            && self.core.prefetch.is_empty()
-            && self.core.loop_top().is_some_and(|l| l.end() == pc);
-        let before = track.then(|| self.side.mem.read48(pc).ok()).flatten();
+        let fetched = self.fetched_before(a);
         if a.pm.ex {
             let v = self.store_value(mv.reg, a.w);
             self.write_move_slot(
@@ -3968,31 +3979,96 @@ impl Sharc {
             let addr = a.addr.wrapping_add(a.k);
             self.write_move_slot(MemWrite { addr, w: a.w, v }, bus)?;
         }
-        if let Some(word) = before {
-            if self.side.mem.read48(pc).ok() != Some(word) {
-                self.core.prefetch.push(Prefetch::LoopStore {
-                    end: pc,
-                    word,
-                    last: self.core.insns + 3,
-                });
+        for p in fetched {
+            if self.code_word(p.addr).map(|w| w.0) != Some(p.word) {
+                self.core.keep_loop_word(p);
             }
         }
         Ok(())
     }
 
     // TRLC-LINKS: REQ-SIM-002
-    /// Write one move slot. During an in-flight `Prefetch::LoopStore` self-store whose block
-    /// has switched back to 32-bit mode (e.g. `FINAL_INIT` clearing `SYSCTL.IMDW0`), a write
+    /// The instructions in the pipeline that the store `a` may rewrite.
+    fn fetched_before(&mut self, a: &MoveAccess) -> Vec<Prefetch> {
+        let idle_words = !self.core.prefetch.is_empty() && !self.core.keeps_loop_words();
+        if idle_words || !self.stores_in_loop(a) {
+            return Vec::new();
+        }
+        self.loop_fetches(self.core.pc)
+    }
+
+    // TRLC-LINKS: REQ-SIM-002
+    /// Whether the store `a` can reach the code of the innermost loop it is in (classic SHARC).
+    fn stores_in_loop(&self, a: &MoveAccess) -> bool {
+        let Some(l) = self.core.loop_top().filter(|_| self.plus.is_none()) else {
+            return false;
+        };
+        let (top, end) = (self.core.pcstk_top() & 0xFF_FFFF, l.end());
+        if !(top..=end).contains(&self.core.pc) {
+            return false;
+        }
+        let code = mem::space(top);
+        if code == Space::Ext {
+            return a.sp == Space::Ext;
+        }
+        let w = if code == Space::Sw {
+            Width::W16
+        } else {
+            Width::W48
+        };
+        let at = |addr, w| mem::locate_for(addr, w, self.chip());
+        let (Some(first), Some(last), Some(s)) = (at(top, w), at(end, w), at(a.addr, a.w)) else {
+            return false;
+        };
+        // the implicit PEy store ends at most four shorts after the explicit one
+        s.0 == first.0 && s.1 + s.2 + 4 > first.1 && s.1 < last.1 + 3
+    }
+
+    // TRLC-LINKS: REQ-SIM-002
+    /// The three instructions the 5-stage pipeline has fetched when the one at `pc` executes, as
+    /// far as they are in the innermost loop (PGR 4-58; EE-345 listing 7 relies on it). A loop that ends before
+    /// them fetches other addresses, and their entries go unused.
+    fn loop_fetches(&mut self, pc: u32) -> Vec<Prefetch> {
+        let (top, end) = (
+            self.core.pcstk_top() & 0xFF_FFFF,
+            self.core.loop_top().map_or(pc, |l| l.end()),
+        );
+        let mut out = Vec::with_capacity(3);
+        let mut addr = pc;
+        for k in 0..4 {
+            let Some((word, visa)) = self.code_word(addr) else {
+                break;
+            };
+            if k > 0 {
+                let at = self.core.insns + k;
+                out.push(Prefetch {
+                    addr,
+                    word,
+                    kind: PrefetchKind::Loop { at, visa },
+                });
+            }
+            let size = if visa {
+                self.decode(word, visa).map_or(1, |i| i.size() as u32)
+            } else {
+                1
+            };
+            addr = if addr == end { top } else { addr + size };
+        }
+        out
+    }
+
+    // TRLC-LINKS: REQ-SIM-002
+    /// Write one move slot. While a rewritten instruction still executes as fetched
+    /// (`PrefetchKind::Loop`) and its block has switched back to 32-bit mode (e.g. `FINAL_INIT` clearing `SYSCTL.IMDW0`), a write
     /// that now lands in internal ROM or reserved space is ignored as on silicon instead of
     /// halting.
     fn write_move_slot(&mut self, wr: MemWrite, bus: &mut dyn SharcBus) -> Result<(), MemErr> {
         let r = self.core.mem_write(wr, &mut self.side, bus);
         if let Err(MemErr::Fault(f)) = r {
-            let in_loop_store = matches!(
-                self.core.prefetch.first(),
-                Some(Prefetch::LoopStore { end, .. }) if *end == self.core.pc && wr.addr == *end
-            );
-            if in_loop_store && matches!(f.region, mem::Region::Rom | mem::Region::Reserved) {
+            if self.core.runs_loop_word()
+                && wr.addr == self.core.pc
+                && matches!(f.region, mem::Region::Rom | mem::Region::Reserved)
+            {
                 return Ok(());
             }
         }
