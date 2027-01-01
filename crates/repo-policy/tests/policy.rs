@@ -32,7 +32,7 @@ const VENDOR_HASHES: &[u64] = &[
 ];
 
 /// Crates whose source files model documented behaviour and must cite their sources.
-const CITING_CRATES: &[&str] = &["sharc", "adsp2146x"];
+const CITING_CRATES: &[&str] = &["sharc", "sharc-chip", "adsp2146x"];
 
 /// Source files of those crates that model no documented behaviour (glue, CLI, test support).
 const CITATION_EXEMPT: &[&str] = &[

@@ -1,0 +1,15 @@
+[package]
+name = "sharc-chip"
+description = "Data-driven hardware descriptions of Analog Devices SHARC processors from public manuals"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"], optional = true }
+
+[features]
+snapshot = ["dep:serde"]
+
+[lints]
+workspace = true
