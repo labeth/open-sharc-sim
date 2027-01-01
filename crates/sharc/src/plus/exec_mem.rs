@@ -46,9 +46,14 @@ impl Sharc {
     /// Whether external instruction address `pc` is a VISA address: the SHARC+ L2/L3 views
     /// (DS-2156x tables 3, 6), else the ADSP-21469 rule (external VISA from 0x600000, DS table 5).
     pub fn ext_is_visa(&self, pc: u32) -> bool {
-        match self.plus {
-            Some(_) => sysmem::is_visa(pc),
-            None => !self.core.sharc_2137x && pc >= 0x60_0000,
+        if self.plus.is_some() {
+            sysmem::is_visa(pc)
+        } else {
+            self.chip()
+                .spec()
+                .mem
+                .ext_visa_base
+                .is_some_and(|base| pc >= base)
         }
     }
 

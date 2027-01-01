@@ -4,41 +4,37 @@ mod common;
 use common::*;
 use sharc::mem::Width;
 use sharc::regs::sysctl::IIVT;
-use sharc::{ResetKind, Ureg};
-use sharc_isa::target::Cpu;
+use sharc::{Chip, ResetKind, Ureg};
 
+// TRLC-LINKS: REQ-SIM-002
 #[test]
 fn identity_execution_reset_snapshot_and_target_switch() {
     let mut s = machine(&[li(Ureg::r(1), 7), nop(), nop()]);
-    s.set_cpu(Cpu::Adsp21489);
+    s.set_chip(Chip::Adsp21489);
     s.core.sysctl |= IIVT;
-    assert_eq!(s.cpu(), Cpu::Adsp21489);
+    assert_eq!(s.chip(), Chip::Adsp21489);
     assert_eq!(s.core.ivt_base(), 0x8C000);
-    assert_eq!(sharc::debug::default_cclk(s.cpu()), 450_000_000);
+    assert_eq!(sharc::debug::default_cclk_for(s.chip()), 450_000_000);
     run_to(&mut s, CODE + 2, 100);
     assert_eq!(fx(&s, 1), 7);
     s.reset(ResetKind::Hard);
-    assert_eq!(s.cpu(), Cpu::Adsp21489);
+    assert_eq!(s.chip(), Chip::Adsp21489);
     let mut other = machine(&[nop()]);
     other.restore(&s.snapshot());
-    assert_eq!(other.cpu(), Cpu::Adsp2146x);
+    assert_eq!(other.chip(), Chip::Adsp21469);
     s.restore(&other.snapshot());
-    assert_eq!(s.cpu(), Cpu::Adsp21489);
-    for cpu in [
-        Cpu::Adsp2137x,
-        Cpu::Adsp2156x,
-        Cpu::Adsp21489,
-        Cpu::Adsp2146x,
-    ] {
-        s.set_cpu(cpu);
-        assert_eq!(s.cpu(), cpu);
+    assert_eq!(s.chip(), Chip::Adsp21489);
+    for chip in Chip::ALL {
+        s.set_chip(chip);
+        assert_eq!(s.chip(), chip);
     }
 }
 
+// TRLC-LINKS: REQ-SIM-002
 #[test]
 fn ram_boundaries_and_aliases_match_the_5mbit_data_sheet() {
     let mut s = machine(&[nop()]);
-    s.set_cpu(Cpu::Adsp21489);
+    s.set_chip(Chip::Adsp21489);
     for (lo, hi) in [
         (0x92000, 0x9DFFF),
         (0xB2000, 0xBDFFF),

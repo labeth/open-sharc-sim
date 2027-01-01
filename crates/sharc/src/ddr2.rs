@@ -144,31 +144,55 @@ impl ExtMem for Ddr2X16 {
     }
 }
 
-/// Sparse SDRAM on the ADSP-21371. The storage and packing are the same as for
-/// x16 DDR2 (2137x HWR 3-62..65); the controller, clock and address map are not.
-/// The generic board populates all four banks (data sheet table 5). A board
-/// with just MS1 fitted can restrict the normal-word range before loading.
+/// Sparse x16 SDR SDRAM backing store parameterized by the chip's bank window and fetch limits
+/// (2137x HWR 3-62..65, 214xx HWR ch. 4). Storage and packing match x16 DDR2.
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "snapshot", derive(serde::Serialize, serde::Deserialize))]
-pub struct Sdram21371 {
+pub struct SdramX16 {
     words: std::ops::Range<u32>,
+    bank_window: u32,
+    fetch_limit: u32,
+    has_visa: bool,
     storage: Ddr2X16,
 }
 
-impl Default for Sdram21371 {
+/// Alias kept for existing ADSP-21371 callers.
+pub type Sdram21371 = SdramX16;
+
+impl Default for SdramX16 {
+    // TRLC-LINKS: REQ-SIM-018
     fn default() -> Self {
-        Self::new(0x0020_0000..0x1000_0000)
+        Self::for_chip(sharc_chip::Chip::Adsp21371)
     }
 }
 
-impl Sdram21371 {
-    pub fn new(words: std::ops::Range<u32>) -> Self {
+impl SdramX16 {
+    // TRLC-LINKS: REQ-SIM-018
+    /// Populate all four external banks according to `chip`'s description.
+    pub fn for_chip(chip: sharc_chip::Chip) -> Self {
+        Self::with_range(chip, 0x0020_0000..0x1000_0000)
+    }
+
+    // TRLC-LINKS: REQ-SIM-018
+    /// Restrict populated normal-word addresses to `words` within `chip`'s bank windows.
+    pub fn with_range(chip: sharc_chip::Chip, words: std::ops::Range<u32>) -> Self {
+        let spec = chip.spec();
         Self {
             words,
+            bank_window: spec.ext_mem.bank_window,
+            fetch_limit: spec.mem.ext_fetch_limit.min(spec.ext_mem.bank_window),
+            has_visa: spec.isa.has_visa,
             storage: Ddr2X16::default(),
         }
     }
 
+    // TRLC-LINKS: REQ-SIM-018
+    /// Construct an ADSP-21371 SDRAM array restricted to `words`.
+    pub fn new(words: std::ops::Range<u32>) -> Self {
+        Self::with_range(sharc_chip::Chip::Adsp21371, words)
+    }
+
+    // TRLC-LINKS: REQ-SIM-018
     fn mapped(&self, addr: u32, w: Width) -> bool {
         if !(0x0020_0000..0x1000_0000).contains(&addr) || w == Width::W64 {
             return false;
@@ -176,31 +200,35 @@ impl Sdram21371 {
         let (first, count) = Ddr2X16::span(addr, w);
         [first / 2, (first + count - 1) / 2]
             .into_iter()
-            .all(|word| self.words.contains(&word) && word & 0x03ff_ffff <= 0x00ff_ffff)
+            .all(|word| self.words.contains(&word) && (word & 0x03ff_ffff) < self.bank_window)
     }
 }
 
-impl ExtMem for Sdram21371 {
+impl ExtMem for SdramX16 {
+    // TRLC-LINKS: REQ-SIM-018
     fn read(&mut self, addr: u32, w: Width) -> Option<u64> {
         if !self.mapped(addr, w) {
             return None;
         }
         self.storage.read(addr, w)
     }
+    // TRLC-LINKS: REQ-SIM-018
     fn write(&mut self, addr: u32, w: Width, v: u64) -> bool {
         self.mapped(addr, w) && self.storage.write(addr, w, v)
     }
+    // TRLC-LINKS: REQ-SIM-018
     fn fetch(&mut self, addr: u32, visa: bool) -> Option<u64> {
-        // Both halves of a packed instruction must be on MS0 (DS p. 7).
-        if visa || addr >= 0x0100_0000 {
+        if (visa && !self.has_visa) || (!visa && addr >= self.fetch_limit) {
             return None;
         }
-        self.read(addr, Width::W48)
+        self.read(addr, if visa { Width::W16 } else { Width::W48 })
     }
+    // TRLC-LINKS: REQ-SIM-018
     #[cfg(feature = "snapshot")]
     fn snapshot_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
+    // TRLC-LINKS: REQ-SIM-018
     fn box_clone(&self) -> Box<dyn ExtMem> {
         Box::new(self.clone())
     }

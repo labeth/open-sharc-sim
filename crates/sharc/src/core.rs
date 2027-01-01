@@ -270,19 +270,10 @@ pub struct Core {
     /// Core IOP registers 0x30020-0x300BF not otherwise modelled (breakpoint registers etc.).
     #[cfg_attr(feature = "snapshot", serde(with = "sim_core::snap::arr"))]
     pub iop_core: [u32; 0xA0],
-    /// The SHARC+ vector table and interrupt registers (PRM table 4-46) instead of the 2146x
-    /// ones; set by `Sharc::set_cpu`, not saved (the 2146x snapshot is unchanged).
+    /// The processor this core models (`Sharc::set_chip` / `Sharc::set_cpu`; not saved, so
+    /// the 2146x snapshot bytes are unchanged).
     #[cfg_attr(feature = "snapshot", serde(skip))]
-    pub plus_ivt: bool,
-    /// An ADSP-2137x core: the ADSP-2146x one with its vector table in internal RAM at 0x90000
-    /// (ADSP-2137x HWR 17-27); set by `Sharc::set_cpu`, not saved.
-    #[cfg_attr(feature = "snapshot", serde(skip))]
-    pub sharc_2137x: bool,
-
-    /// ADSP-21489 identity; its 5-Mbit RAM and IVT match the 21469 (DS-2148x table 5).
-    /// Selected by `Sharc::set_cpu`, not by a snapshot.
-    #[cfg_attr(feature = "snapshot", serde(skip))]
-    pub sharc_21489: bool,
+    pub chip: sharc_chip::Chip,
 
     /// Address of the next instruction to execute.
     pub pc: u32,
@@ -341,9 +332,7 @@ impl Default for Core {
             sysctl: 0,
             brkctl: 0,
             iop_core: [0; 0xA0],
-            plus_ivt: false,
-            sharc_2137x: false,
-            sharc_21489: false,
+            chip: sharc_chip::Chip::Adsp21469,
             pc: 0,
             pcstk: [0; PCSTK_DEPTH],
             pcstkp: 0,
@@ -589,7 +578,7 @@ impl Core {
     /// has no such interrupt (a 2146x peripheral interrupt on a SHARC+ core). SHARC+: IRPTL bit
     /// = interrupt number (PRM table 4-46; LIRPTL removed).
     fn latch_bit(&self, idx: u8) -> Option<(bool, u8)> {
-        if self.plus_ivt {
+        if self.chip.is_plus() {
             ivt::plus_number(idx).map(|n| (false, n))
         } else {
             Some(ivt::latch_bit(idx))
@@ -672,7 +661,7 @@ impl Core {
             }
             a
         };
-        if self.plus_ivt {
+        if self.chip.is_plus() {
             &ivt::PLUS_TABLE
         } else {
             &ORDER_2146X
@@ -696,9 +685,16 @@ impl Core {
     }
 
     // TRLC-LINKS: REQ-SIM-002
+    /// Static hardware description of the selected processor.
+    #[inline]
+    pub fn spec(&self) -> &'static sharc_chip::ChipSpec {
+        self.chip.spec()
+    }
+
+    // TRLC-LINKS: REQ-SIM-002
     /// The vector address of interrupt `idx`: four instructions per vector.
     pub fn vector(&self, idx: u8) -> u32 {
-        let pos = if self.plus_ivt {
+        let pos = if self.chip.is_plus() {
             ivt::plus_number(idx).unwrap_or(0)
         } else {
             idx
@@ -730,14 +726,16 @@ impl Core {
     }
 
     // TRLC-LINKS: REQ-SIM-002
-    /// IVT base: internal RAM 0x8C000 when SYSCTL.IIVT, else ROM 0x80000 (PGR 7-27, DS table 3).
-    /// ADSP-21371: internal RAM 0x90000 (HWR 17-27). SHARC+: see `plus_ivt_base`.
+    /// IVT base from [`sharc_chip::MemMap`]: internal RAM when `SYSCTL.IIVT`, else ROM
+    /// (PGR 7-27, DS table 3, 2137x HWR 17-27). SHARC+: see `plus_ivt_base`.
     pub fn ivt_base(&self) -> u32 {
-        match (self.plus_ivt, self.sysctl & SC::IIVT != 0) {
-            (true, iivt) => self.plus_ivt_base(iivt),
-            (false, true) if self.sharc_2137x => 0x9_0000,
-            (false, true) => 0x8_C000,
-            (false, false) => 0x8_0000,
+        let iivt = self.sysctl & SC::IIVT != 0;
+        if self.chip.is_plus() {
+            self.plus_ivt_base(iivt)
+        } else if iivt {
+            self.spec().mem.ivt_ram_pm
+        } else {
+            self.spec().mem.ivt_rom_pm
         }
     }
 
@@ -1132,7 +1130,7 @@ impl Core {
             Ureg::MODE1 => self.set_mode1(w),
             Ureg::MODE2 => {
                 let old = self.mode2;
-                let m = M2::WRITABLE | if self.plus_ivt { M2::SLOWLOOP } else { 0 };
+                let m = M2::WRITABLE | if self.chip.is_plus() { M2::SLOWLOOP } else { 0 };
                 self.mode2 = (self.mode2 & !m) | (w & m);
                 self.note_latent(Ureg::MODE2, old);
             }
@@ -1205,12 +1203,10 @@ impl Core {
     // TRLC-LINKS: REQ-SIM-002
     /// Reset (PGR table A-18): registers to their reset values; memory is kept.
     pub fn reset(&mut self) {
-        let (iop, sharc_2137x) = (self.iop_core, self.sharc_2137x);
-        let sharc_21489 = self.sharc_21489;
+        let (iop, chip) = (self.iop_core, self.chip);
         *self = Core::default();
         self.iop_core = iop;
-        self.sharc_2137x = sharc_2137x;
-        self.sharc_21489 = sharc_21489;
+        self.chip = chip;
         self.update_stack_flags();
     }
 }
@@ -1260,9 +1256,9 @@ pub enum MemErr {
 
 // TRLC-LINKS: REQ-SIM-002
 /// "The LW mnemonic is not applicable to external memory" (ADSP-214xx HWR 4-170): a long word
-/// access there faults on the ADSP-2146x. The SHARC+ manuals state no such restriction.
+/// access there faults on classic SHARC parts. The SHARC+ manuals state no such restriction.
 fn check_ext_width(addr: u32, w: Width, side: &CoreSide) -> Result<(), MemErr> {
-    if w == Width::W64 && !side.mem.plus_layout {
+    if w == Width::W64 && !side.mem.chip.spec().mem.ext_lw_allowed {
         return Err(MemErr::Fault(mem::Fault {
             addr,
             region: mem::Region::ExternalLongWord,

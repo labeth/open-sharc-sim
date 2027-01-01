@@ -51,7 +51,7 @@ pub(crate) fn place(addr: u32, w: Width, plus: bool) -> Option<Loc> {
 /// internal words, including partial words crossing the ADSP-21371 SRAM boundary.
 pub(crate) fn place_in(addr: u32, w: Width, mem: &mem::InternalMem) -> Option<Loc> {
     match mem::space(addr) {
-        Space::Iop | Space::Ext => place(addr, w, mem.plus_layout),
+        Space::Iop | Space::Ext => place(addr, w, mem.chip.is_plus()),
         _ => mem.locate_ram(addr, w),
     }
 }
@@ -130,7 +130,7 @@ impl std::fmt::Display for Meeting {
 #[test]
 fn device_bounds_preserve_only_real_sram_aliases() {
     let mut m = mem::InternalMem::default();
-    m.adsp2137x = true;
+    m.chip = sharc_chip::Chip::Adsp21371;
     assert!(overlap(
         place_in(0x9_0000, Width::W48, &m).unwrap(),
         place_in(0x9_8000, Width::W32, &m).unwrap()

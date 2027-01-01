@@ -572,14 +572,65 @@ pub struct CondState {
 }
 
 // TRLC-LINKS: REQ-SIM-002
-/// Evaluate a condition code on given status (PGR table 4-37 and footnotes on 4-93).
+/// Evaluate a condition code on given status (PGR table 4-37 and footnotes on 4-93),
+/// defaulting condition 14 to `SF` (ADSP-214xx).
 pub fn cond_on(c: Cond, st: CondState) -> bool {
+    cond_on_chip(c, st, sharc_chip::Cond14::BitFifoSf)
+}
+
+// TRLC-LINKS: REQ-SIM-002
+/// Evaluate a condition code using the chip's condition-14 rule (`sharc_chip::Cond14`).
+pub fn cond_on_chip(c: Cond, st: CondState, cond14: sharc_chip::Cond14) -> bool {
     match c.0 & 31 {
+        14 => cond14_val(st, cond14),
+        30 => !cond14_val(st, cond14),
         15 => st.curlcntr != 1, // NOT LCE
         31 => true,
-        n @ 0..=14 => base_cond(n, st),
+        n @ 0..=13 => base_cond(n, st),
         n => !base_cond(n - 16, st),
     }
+}
+
+// TRLC-LINKS: REQ-SIM-002
+/// Condition code 14 per chip (PGR table 10-4 footnote 1).
+fn cond14_val(st: CondState, cond14: sharc_chip::Cond14) -> bool {
+    match cond14 {
+        sharc_chip::Cond14::BitFifoSf => st.astat & A::SF != 0,
+        sharc_chip::Cond14::BusMaster => true,
+        sharc_chip::Cond14::Unavailable => false,
+    }
+}
+
+// TRLC-LINKS: REQ-SIM-002
+/// Whether `insn` is supported by `spec`'s ISA and condition-code table (PGR tables 1-2, 3-9,
+/// 10-4). Enforced here so chip restrictions hold regardless of the sibling `sharc-isa` version.
+pub(crate) fn chip_accepts_insn(spec: &sharc_chip::ChipSpec, insn: &Insn) -> bool {
+    if !spec.isa.has_modify_to && matches!(insn.kind, Kind::Modify { is, id, .. } if is != id) {
+        return false;
+    }
+    if !spec.isa.has_bit_fifo && uses_bit_fifo(&insn.op) {
+        return false;
+    }
+    !(spec.isa.cond14 == sharc_chip::Cond14::Unavailable && matches!(insn.cond.0, 14 | 30))
+}
+
+// TRLC-LINKS: REQ-SIM-002
+/// Whether `op` is one of the shifter bit-FIFO operations (PGR 3-27, table 3-9).
+fn uses_bit_fifo(op: &Op) -> bool {
+    use sharc_isa::compute::{Compute, ShiftImm, ShiftOp};
+    let s = match *op {
+        Op::Compute(Compute::Shift { op, .. }) => op,
+        Op::ShiftImm(ShiftImm::Op { op, .. }) => op,
+        _ => return false,
+    };
+    matches!(
+        s,
+        ShiftOp::Bitdep
+            | ShiftOp::Bitext
+            | ShiftOp::BitextNu
+            | ShiftOp::BffwrpSet
+            | ShiftOp::BffwrpGet
+    )
 }
 
 /// The ASTAT bit each of the codes 0-14 tests (0: codes LT, LE and FLAGn_IN, which are not
@@ -1033,17 +1084,11 @@ impl Sharc {
     }
     // TRLC-LINKS: REQ-SIM-020
     pub fn restore(&mut self, s: &Snapshot) {
-        let sharc_2137x = self.core.sharc_2137x;
-        let sharc_21489 = self.core.sharc_21489;
+        let chip = self.core.chip;
         self.core = s.core.clone();
-        self.core.sharc_2137x = sharc_2137x;
-        self.core.sharc_21489 = sharc_21489;
+        self.core.chip = chip;
         self.side = s.side.clone();
-        self.side.mem.adsp2137x = sharc_2137x;
-        // the SHARC+ switches are not saved: keep the target this core models
-        let plus = self.plus.is_some();
-        self.core.plus_ivt = plus;
-        self.side.mem.plus_layout = plus;
+        self.side.mem.chip = chip;
         self.flush_code();
     }
 
@@ -2147,9 +2192,8 @@ impl Sharc {
                     f.region
                 ))
             }),
-            Space::Sw if self.cpu().has_visa() => self.fetch_visa(pc),
-            // ADSP-21371 data sheet table 5: instruction fetch is confined to bank 0.
-            Space::Ext if !self.core.sharc_2137x || pc < 0x0400_0000 => self.fetch_ext(pc, bus),
+            Space::Sw if self.chip().spec().isa.has_visa => self.fetch_visa(pc),
+            Space::Ext if pc < self.chip().spec().mem.ext_fetch_limit => self.fetch_ext(pc, bus),
             _ => Err(Stop::Halt(format!(
                 "instruction fetch from {pc:#x} (not instruction memory)"
             ))),
@@ -2236,19 +2280,19 @@ impl Sharc {
 
     // TRLC-LINKS: REQ-SIM-002
     fn decode_slow(&mut self, w: u64, visa: bool) -> Option<Insn> {
+        let spec = self.chip().spec();
+        if visa && !spec.isa.has_visa {
+            return None;
+        }
         let cpu = self.cpu();
         *self.cache.entry((w, visa)).or_insert_with(|| {
-            sharc_isa::target::decode(
-                w,
-                if visa {
-                    sharc_isa::Space::Visa
-                } else {
-                    sharc_isa::Space::Isa
-                },
-                cpu,
-            )
-            .ok()
-            .map(|t| t.insn)
+            let space = if visa {
+                sharc_isa::Space::Visa
+            } else {
+                sharc_isa::Space::Isa
+            };
+            let insn = sharc_isa::target::decode(w, space, cpu).ok()?.insn;
+            chip_accepts_insn(spec, &insn).then_some(insn)
         })
     }
 
@@ -2280,7 +2324,7 @@ impl Sharc {
             curlcntr: cur,
             mode1: core.eff_mode1(),
         };
-        cond_on(c, st)
+        cond_on_chip(c, st, core.spec().isa.cond14)
     }
 
     // TRLC-LINKS: REQ-SIM-002

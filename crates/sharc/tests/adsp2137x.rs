@@ -4,8 +4,7 @@ mod common;
 use common::*;
 use sharc::mem::{InternalMem, Region, Width};
 use sharc::regs::sysctl::IIVT;
-use sharc::Ureg;
-use sharc_isa::target::Cpu;
+use sharc::{Chip, Ureg};
 
 // TRLC-LINKS: REQ-SIM-002
 #[test]
@@ -28,7 +27,7 @@ fn simd_pointer_table_replicates_dag_sources_but_pairs_data_registers() {
     ];
     for slow in [true, false] {
         let mut s = machine(&prog);
-        s.set_cpu(Cpu::Adsp2137x);
+        s.set_chip(Chip::Adsp21371);
         s.slow_only = slow;
         let _ = s.run(&mut sharc::NullBus, 1000, None);
         for (i, value) in [0xc0123, 0xc0123, 17, 17, 0x123, 0x456]
@@ -56,7 +55,7 @@ fn self_rewriting_loop_executes_only_after_the_pipeline_drains() {
         let end = CODE + u32::try_from(length).unwrap();
         program.push(abs_move(PM_WRITE, Ureg::PX, end));
         let mut s = machine(&program);
-        s.set_cpu(Cpu::Adsp2137x);
+        s.set_chip(Chip::Adsp21371);
         let replacement = li(Ureg::r(7), 71);
         s.core.px = replacement << 16;
         run_to(&mut s, end + 1, 32);
@@ -70,20 +69,20 @@ fn self_rewriting_loop_executes_only_after_the_pipeline_drains() {
 fn runs_as_the_2146x_core_with_its_own_vector_table() {
     let mut s = machine(&[li(Ureg::r(1), 7), nop(), nop()]);
     s.core.sysctl |= IIVT;
-    assert_eq!((s.cpu(), s.core.ivt_base()), (Cpu::Adsp2146x, 0x8_C000));
-    s.set_cpu(Cpu::Adsp2137x);
-    assert_eq!((s.cpu(), s.core.ivt_base()), (Cpu::Adsp2137x, 0x9_0000));
+    assert_eq!((s.chip(), s.core.ivt_base()), (Chip::Adsp21469, 0x8_C000));
+    s.set_chip(Chip::Adsp21371);
+    assert_eq!((s.chip(), s.core.ivt_base()), (Chip::Adsp21371, 0x9_0000));
     run_to(&mut s, CODE + 2, 100);
     assert_eq!(fx(&s, 1), 7);
     s.reset(sharc::ResetKind::Hard);
-    assert_eq!(s.cpu(), Cpu::Adsp2137x);
+    assert_eq!(s.chip(), Chip::Adsp21371);
     // The processor is not part of a saved state.
     let mut plain = machine(&[nop()]);
     plain.restore(&s.snapshot());
-    assert_eq!(plain.cpu(), Cpu::Adsp2146x);
+    assert_eq!(plain.chip(), Chip::Adsp21469);
     s.restore(&plain.snapshot());
-    assert_eq!(s.cpu(), Cpu::Adsp2137x);
-    s.set_cpu(Cpu::Adsp2146x);
+    assert_eq!(s.chip(), Chip::Adsp21371);
+    s.set_chip(Chip::Adsp21469);
     s.core.sysctl |= IIVT;
     assert_eq!(s.core.ivt_base(), 0x8_C000);
 }
@@ -92,7 +91,7 @@ fn runs_as_the_2146x_core_with_its_own_vector_table() {
 #[test]
 fn table3_sram_bounds_and_physical_aliases() {
     let mut m = InternalMem::default();
-    m.adsp2137x = true;
+    m.chip = Chip::Adsp21371;
     for (b, lw, pm, nw, sw) in [
         (0, 0x4_C000, 0x9_0000, 0x9_8000, 0x13_0000),
         (1, 0x5_C000, 0xB_0000, 0xB_8000, 0x17_0000),
@@ -165,14 +164,13 @@ fn table3_sram_bounds_and_physical_aliases() {
 #[test]
 fn normal_word_fast_lookup_matches_all_device_maps() {
     let mut m = InternalMem::default();
-    for (plus, adsp2137x) in [(false, false), (true, false), (false, true)] {
-        m.plus_layout = plus;
-        m.adsp2137x = adsp2137x;
+    for chip in Chip::ALL {
+        m.chip = chip;
         for addr in 0x8_0000..0x10_0000 {
             assert_eq!(
                 m.nw32_ram(addr).is_some(),
                 m.read(addr, Width::W32).is_ok(),
-                "{addr:#x}: plus={plus}, 2137x={adsp2137x}"
+                "{addr:#x}: chip={chip}"
             );
         }
     }
@@ -195,7 +193,7 @@ fn tiers_agree_when_a_loop_reaches_the_sram_boundary() {
                 idle(),
             ];
             let mut s = machine(&prog);
-            s.set_cpu(Cpu::Adsp2137x);
+            s.set_chip(Chip::Adsp21371);
             s.slow_only = slow;
             s.jit = jit;
             s.jit_promote_work = 0;

@@ -543,6 +543,7 @@ dependencies = [
  "serde",
  "sharc-as",
  "sharc-cc",
+ "sharc-chip",
  "sharc-isa",
  "sharc-ld",
  "sharc-obj",

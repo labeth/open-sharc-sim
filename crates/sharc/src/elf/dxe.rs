@@ -10,12 +10,13 @@
 //! Logical width and bus come from per-section attributes, checked against segmentInfo;
 //! neither section names nor divisibility choose the encoding. Other profiles fail closed.
 //! CCES DWARF is deliberately not passed to the open toolchain's DWARF reader.
+use sharc_chip::Chip;
 use sharc_obj::{Bind, ObjKind, Object, SecFlags, Section, SymKind, SymSection, Symbol, Width};
 
 #[derive(Default, Debug)]
 pub struct Options {
-    /// Explicit device selection when file attributes are absent. Conflicts are errors.
-    pub cpu: Option<sharc_isa::target::Cpu>,
+    /// Explicit chip selection when file attributes are absent. Conflicts are errors.
+    pub chip: Option<Chip>,
     /// ELF section indices explicitly known by the caller to be NO_INIT reservations.
     /// These must be NOBITS. Other NOBITS are rejected: the observed metadata does not
     /// distinguish zero-fill from NO_INIT, so silently clearing either is unsafe.
@@ -73,8 +74,14 @@ pub(crate) fn validate_load(sim: &crate::Sharc, o: &Object) -> Result<(), String
     if o.entry == 0 {
         return Err("DXE has no entry point (e_entry=0); select an explicit entry, e.g. Options.entry=Some(0x90004) for RAM reset".into());
     }
-    if sim.cpu() != sharc_isa::target::Cpu::Adsp2137x {
-        return Err("CCES ADSP-21371 DXE requires an ADSP-2137x core".into());
+    if let Some(target) = super::chip_of(o) {
+        if sim.chip() != target {
+            return Err(format!(
+                "DXE targets {}, cannot load on {}",
+                target.spec().part_name,
+                sim.chip().spec().part_name
+            ));
+        }
     }
     let mut occupied = std::collections::BTreeSet::new();
     for sec in o.sections.iter().filter(|s| s.flags.alloc) {
@@ -99,7 +106,6 @@ pub(crate) fn validate_load(sim: &crate::Sharc, o: &Object) -> Result<(), String
 
 /// Parse and validate the entire image before the simulator is touched.
 pub fn parse(b: &[u8], options: &Options) -> Result<Object, String> {
-    use sharc_isa::target::Cpu;
     if b.get(..7) != Some(b"\x7fELF\x01\x01\x01")
         || u16_at(b, 16)? != 2
         || u16_at(b, 18)? != 0x85
@@ -163,11 +169,15 @@ pub fn parse(b: &[u8], options: &Options) -> Result<Object, String> {
             let body = a.get(p + 5..end).ok_or_else(err)?;
             match tag {
                 1 => {
-                    // Observed file attributes: CPU string, ABI/version fields.
-                    if body != b"\x04ADSP-21371\0\x05\x04\x06\x0e\x08\x01"
-                        || device.replace(Cpu::Adsp2137x).is_some()
-                    {
-                        return Err(err());
+                    // Observed file attributes (CCES 2.12.1): tag 0x04 NUL-terminated part name,
+                    // followed by ABI/version bytes.
+                    let rest = body.strip_prefix(&[0x04]).ok_or_else(err)?;
+                    let nul = rest.iter().position(|&x| x == 0).ok_or_else(err)?;
+                    let name = std::str::from_utf8(&rest[..nul]).map_err(|_| err())?;
+                    let chip = Chip::from_dxe_name(name)
+                        .ok_or_else(|| format!("unsupported DXE target processor `{name}`"))?;
+                    if device.replace(chip).is_some() {
+                        return Err("duplicate DXE file attribute record".into());
                     }
                 }
                 2 => {
@@ -190,11 +200,12 @@ pub fn parse(b: &[u8], options: &Options) -> Result<Object, String> {
             p = end;
         }
     }
-    if options.cpu.is_some_and(|c| c != Cpu::Adsp2137x)
-        || device.or(options.cpu) != Some(Cpu::Adsp2137x)
-    {
-        return Err("DXE requires unambiguous ADSP-21371 device selection".into());
+    if device.zip(options.chip).is_some_and(|(a, b)| a != b) {
+        return Err("conflicting DXE device selections".into());
     }
+    let chip = device
+        .or(options.chip)
+        .ok_or_else(|| "DXE requires unambiguous target chip selection".to_string())?;
     let segments = segments.ok_or_else(err)?;
     if segments.len() % 24 != 0 {
         return Err(err());
@@ -288,7 +299,7 @@ pub fn parse(b: &[u8], options: &Options) -> Result<Object, String> {
     }
     let mut o = Object {
         kind: ObjKind::Executable,
-        flags: sharc_obj::EF_SHARC_2137X,
+        flags: chip.spec().elf_family,
         entry: options.entry.unwrap_or(u32_at(b, 24)?),
         ..Object::default()
     };

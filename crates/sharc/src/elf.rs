@@ -97,6 +97,13 @@ pub fn parse(bytes: &[u8]) -> Result<Object, String> {
 }
 
 // TRLC-LINKS: REQ-SIM-030
+/// The chip an executable was linked for (the processor family in the ELF `e_flags`); `None`
+/// when it names none this simulator supports.
+pub fn chip_of(o: &Object) -> Option<sharc_chip::Chip> {
+    sharc_chip::Chip::from_elf_flags(o.flags)
+}
+
+// TRLC-LINKS: REQ-SIM-030
 /// The processor an executable was linked for (the processor family in the ELF `e_flags`, which
 /// `-mcpu=` of the toolchain sets); `None` when it names none this simulator has.
 pub fn cpu_of(o: &Object) -> Option<Cpu> {
@@ -108,9 +115,9 @@ pub fn cpu_of(o: &Object) -> Option<Cpu> {
 /// processors when `o` was linked for another one (`debug::Debugger::load_program` chooses the
 /// core from the executable).
 pub fn load_parsed(sim: &mut Sharc, o: &Object) -> Result<DebugInfo, String> {
-    load_object(sim, o).map_err(|e| match cpu_of(o) {
-        Some(c) if c != sim.cpu() => {
-            format!("{e} (linked for {c}, loaded on an {} core)", sim.cpu())
+    load_object(sim, o).map_err(|e| match chip_of(o) {
+        Some(c) if c != sim.chip() => {
+            format!("{e} (linked for {c}, loaded on an {} core)", sim.chip())
         }
         _ => e,
     })?;

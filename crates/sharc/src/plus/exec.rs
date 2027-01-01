@@ -150,29 +150,23 @@ struct PointerConv {
 
 impl Sharc {
     // TRLC-LINKS: REQ-SIM-008
-    /// Select the processor the core models. The ADSP-2146x is the default; a SHARC+ core runs
-    /// in the step tier only (the fast and JIT tiers are built for the 2146x pipeline). An
-    /// ADSP-2137x shares the classic pipeline but has its own ISA, SRAM and IVT.
-    /// The ADSP-21489 shares the 21469's pipeline, 5-Mbit RAM map and vector table
-    /// (DS-2148x rev I table 5), but retains its own ELF/debug identity.
-    pub fn set_cpu(&mut self, cpu: Cpu) {
-        let plus = cpu.core() == target::Core::SharcPlus;
-        if self.cpu() != cpu {
+    /// Select the processor the core models via [`sharc_chip::Chip`].
+    /// Classic 5-stage cores run all tiers; SHARC+ runs in the reference interpreter tier.
+    pub fn set_chip(&mut self, chip: sharc_chip::Chip) {
+        let plus = chip.is_plus();
+        if self.core.chip != chip {
             self.flush_code();
             self.core.icache = Default::default();
         }
-        self.plus = plus.then(|| Box::new(PlusState::new(cpu)));
+        self.core.chip = chip;
+        self.side.mem.chip = chip;
+        self.plus = plus.then(|| Box::new(PlusState::new(Cpu::Adsp2156x)));
         if plus {
             self.slow_only = true;
             self.jit = false;
-        }
-        self.core.plus_ivt = plus;
-        self.core.sharc_2137x = cpu.core() == target::Core::Sharc2137x;
-        self.core.sharc_21489 = cpu == Cpu::Adsp21489;
-        self.side.mem.plus_layout = plus;
-        self.side.mem.adsp2137x = self.core.sharc_2137x;
-        if plus && self.side.ext.is_none() {
-            self.side.ext = Some(Box::new(sysmem::SysMem::default()));
+            if self.side.ext.is_none() {
+                self.side.ext = Some(Box::new(sysmem::SysMem::default()));
+            }
         }
         self.cache.clear();
         self.dcache.iter_mut().for_each(|e| *e = None);
@@ -180,13 +174,30 @@ impl Sharc {
 
     // TRLC-LINKS: REQ-SIM-002
     /// The processor the core models.
+    #[inline]
+    pub fn chip(&self) -> sharc_chip::Chip {
+        self.core.chip
+    }
+
+    // TRLC-LINKS: REQ-SIM-008
+    /// Select the processor from a toolchain [`Cpu`]. Resolves via the ELF family code so this
+    /// works identically with both the 2-variant and 4-variant `sharc-isa` `Cpu` enums.
+    pub fn set_cpu(&mut self, cpu: Cpu) {
+        let chip = sharc_chip::Chip::from_elf_flags(cpu.elf_family())
+            .unwrap_or(sharc_chip::Chip::Adsp21469);
+        self.set_chip(chip);
+    }
+
+    // TRLC-LINKS: REQ-SIM-002
+    /// The toolchain [`Cpu`] corresponding to the selected chip.
     pub fn cpu(&self) -> Cpu {
-        match &self.plus {
-            Some(p) => p.cpu,
-            None if self.core.sharc_2137x => Cpu::Adsp2137x,
-            None if self.core.sharc_21489 => Cpu::Adsp21489,
-            None => Cpu::Adsp2146x,
-        }
+        Cpu::from_elf_flags(self.core.chip.spec().elf_family).unwrap_or_else(|| {
+            if self.core.chip.is_plus() {
+                Cpu::Adsp2156x
+            } else {
+                Cpu::Adsp2146x
+            }
+        })
     }
 
     // TRLC-LINKS: REQ-SIM-002

@@ -33,4 +33,6 @@ pub mod shifter;
 pub use crate::core::Core;
 pub use exec::{Exit, ResetKind, Sharc, Skipped, Snapshot, Stop, TraceEvent};
 pub use mem::{CoreSide, ExtAccess, ExtMem, ExtTiming, MemWrite, NullBus, SharcBus, Width};
+pub use sharc_chip as chip;
+pub use sharc_chip::{Chip, ChipSpec};
 pub use sharc_isa::Ureg;

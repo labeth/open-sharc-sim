@@ -84,10 +84,8 @@ pub struct Compiled {
     pub guards: u16,
     /// Compiled for SIMD (MODE1.PEYEN).
     pub simd: bool,
-    /// Compiled for the ADSP-2156x memory layout.
-    pub plus: bool,
-    /// Compiled for the ADSP-21371 physical SRAM bounds.
-    pub adsp2137x: bool,
+    /// Processor whose SRAM bounds were compiled into inline normal-word checks.
+    pub chip: sharc_chip::Chip,
     /// Caller's key for the static cycle costs (PM-conflict stalls).
     pub tag: u64,
 }
@@ -103,8 +101,7 @@ impl Clone for Compiled {
             mode: self.mode,
             guards: self.guards,
             simd: self.simd,
-            plus: self.plus,
-            adsp2137x: self.adsp2137x,
+            chip: self.chip,
             tag: self.tag,
         }
     }
@@ -209,11 +206,8 @@ pub struct Spec {
     pub mode: Mode,
     pub guards: u16,
     pub simd: bool,
-    /// ADSP-2156x memory layout (`InternalMem::plus_layout`): the RAM bounds of the inline
-    /// normal-word checks.
-    pub plus: bool,
-    /// ADSP-21371 SRAM bounds, independent of alias coordinate layout.
-    pub adsp2137x: bool,
+    /// Processor whose SRAM bounds govern the inline normal-word checks.
+    pub chip: sharc_chip::Chip,
 }
 
 /// JIT compiler (not built: feature `jit` off).
@@ -393,8 +387,7 @@ mod imp {
                 mode: spec.mode,
                 guards: spec.guards,
                 simd: spec.simd,
-                plus: spec.plus,
-                adsp2137x: spec.adsp2137x,
+                chip: spec.chip,
                 tag: 0,
             })
         }
@@ -432,8 +425,7 @@ mod imp {
                 used_r,
                 used_i,
                 simd: spec.simd,
-                plus: spec.plus,
-                adsp2137x: spec.adsp2137x,
+                chip: spec.chip,
             };
             let mut g = Gen::new(&mut b, hsig, gs);
             g.body(ops, cost, spec.lce);
@@ -514,8 +506,7 @@ mod imp {
         used_r: u16,
         used_i: u16,
         simd: bool,
-        plus: bool,
-        adsp2137x: bool,
+        chip: sharc_chip::Chip,
     }
 
     /// Where an instruction leaves compiled code when a check fails: the exit block, with the
@@ -605,10 +596,8 @@ mod imp {
         start: Variable,
         pushed: Variable,
         guards: u16,
-        /// ADSP-2156x memory layout (`mem::ram_shorts`).
-        plus: bool,
-        /// ADSP-21371 physical SRAM bounds.
-        adsp2137x: bool,
+        /// Processor whose SRAM bounds govern `check_nw_ram`.
+        chip: sharc_chip::Chip,
         /// Body length.
         n: usize,
         /// Flag groups the current instruction need not compute (dead: overwritten before
@@ -759,8 +748,7 @@ mod imp {
                 start,
                 pushed,
                 guards: gs.guards,
-                plus: gs.plus,
-                adsp2137x: gs.adsp2137x,
+                chip: gs.chip,
                 n: 0,
                 skip_alu: false,
                 skip_mul: false,
@@ -1147,19 +1135,9 @@ mod imp {
             let blk = self.b.ins().ushr_imm_u(o, 17);
             let lo17 = self.b.ins().band_imm_u(o, 0x1_FFFF);
             let s = self.b.ins().ishl_imm_u(lo17, 1);
-            let low = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, blk, 2);
-            let (ram_a, ram_b) = (
-                crate::mem::ram_shorts_for(0, self.plus, self.adsp2137x),
-                crate::mem::ram_shorts_for(2, self.plus, self.adsp2137x),
-            );
-            let lo_a = self.c32(ram_a.0 as i64);
-            let z = self.c32(ram_b.0 as i64);
-            let lo = self.b.ins().select(low, lo_a, z);
-            let hi_a = self.c32(ram_a.1 as i64);
-            let hi_b = self.c32(ram_b.1 as i64);
-            let hi = self.b.ins().select(low, hi_a, hi_b);
+            let (lo, hi) = self.ram_bounds(blk);
             let below = self.b.ins().icmp(IntCC::UnsignedLessThan, s, lo);
-            let above = self.b.ins().icmp(IntCC::UnsignedGreaterThan, s, hi);
+            let above = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, s, hi);
             let bad = self.b.ins().bor(below, above);
             self.bail_if(bad, bail.exit, bail.k);
             // SYSCTL.IMDW of the block
@@ -1171,6 +1149,35 @@ mod imp {
             let bit = self.b.ins().band_imm_u(sh, 1);
             self.bail_if(bit, bail.exit, bail.k);
             (blk, s)
+        }
+
+        // TRLC-LINKS: REQ-SIM-002
+        /// Inclusive `(lo, hi)` SRAM short bounds of internal block `blk` from `self.chip`.
+        /// Emits a single select when blocks 0/1 and 2/3 share bounds (all current chips)
+        /// and a 4-way select for asymmetric future chips.
+        fn ram_bounds(&mut self, blk: Value) -> (Value, Value) {
+            let b = self.chip.spec().mem.blocks;
+            if b[0].ram == b[1].ram && b[2].ram == b[3].ram {
+                let low = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, blk, 2);
+                let lo_a = self.c32(b[0].ram.0 as i64);
+                let lo_b = self.c32(b[2].ram.0 as i64);
+                let hi_a = self.c32(b[0].ram.1 as i64);
+                let hi_b = self.c32(b[2].ram.1 as i64);
+                return (
+                    self.b.ins().select(low, lo_a, lo_b),
+                    self.b.ins().select(low, hi_a, hi_b),
+                );
+            }
+            let sel = |g: &mut Self, vals: [usize; 4]| {
+                let b0 = g.b.ins().icmp_imm_u(IntCC::Equal, blk, 0);
+                let b2 = g.b.ins().icmp_imm_u(IntCC::Equal, blk, 2);
+                let low = g.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, blk, 2);
+                let v = vals.map(|x| g.c32(x as i64));
+                let p01 = g.b.ins().select(b0, v[0], v[1]);
+                let p23 = g.b.ins().select(b2, v[2], v[3]);
+                g.b.ins().select(low, p01, p23)
+            };
+            (sel(self, b.map(|x| x.ram.0)), sel(self, b.map(|x| x.ram.1)))
         }
 
         // TRLC-LINKS: REQ-SIM-002

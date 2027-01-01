@@ -8,6 +8,7 @@ version.workspace = true
 [dependencies]
 serde = { version = "1", features = ["derive"], optional = true }
 sim-core = { path = "../sim-core" }
+sharc-chip = { path = "../sharc-chip" }
 sharc-isa = { path = "../../../open-sharc-toolchain/crates/sharc-isa" }
 sharc-obj = { path = "../../../open-sharc-toolchain/crates/sharc-obj" }
 # JIT tier (Apache-2.0 WITH LLVM-exception)
@@ -19,7 +20,7 @@ cranelift-native = { version = "0.134", optional = true }
 
 [features]
 # Serialisable state (serde derives) for snapshots to file.
-snapshot = ["dep:serde", "sim-core/snapshot"]
+snapshot = ["dep:serde", "sim-core/snapshot", "sharc-chip/snapshot"]
 default = ["jit"]
 jit = ["dep:cranelift-codegen", "dep:cranelift-frontend", "dep:cranelift-jit", "dep:cranelift-module", "dep:cranelift-native"]
 

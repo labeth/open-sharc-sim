@@ -10,7 +10,7 @@ use crate::plus::timing::{self, Uses, Writes};
 use sharc_isa::btb;
 use sharc_isa::compute::{Compute as C, MfAlu, MfMul, MulOp};
 use sharc_isa::dp::DpOp;
-use sharc_isa::machine::Machine;
+use sharc_isa::machine::{Adsp2146x, Machine, SharcPlus};
 
 /// Loop state before an instruction (for the loop-exit flush, table 4-41).
 #[derive(Clone, Copy)]
@@ -384,7 +384,11 @@ impl Sharc {
     // TRLC-LINKS: REQ-SIM-002, REQ-SIM-010
     /// The shared timing model of the simulated core (`sharc_isa::machine`).
     pub(crate) fn machine(&self) -> &'static dyn Machine {
-        self.cpu().machine()
+        if self.plus.is_some() {
+            &SharcPlus
+        } else {
+            &Adsp2146x
+        }
     }
 
     // TRLC-LINKS: REQ-SIM-010

@@ -555,9 +555,9 @@ impl JitKey {
     /// saturation and rounding mode, and no register guarded that is not guarded now.
     fn fits(&self, c: &crate::jit::Compiled) -> bool {
         let s = &self.spec;
-        let same = (c.n, c.end, c.simd, c.plus, c.tag) == (self.n, s.end, s.simd, s.plus, self.tag);
+        let same = (c.n, c.end, c.simd, c.chip, c.tag) == (self.n, s.end, s.simd, s.chip, self.tag);
         let mode = c.mode.alusat == s.mode.alusat && c.mode.rnd == s.mode.rnd;
-        same && c.adsp2137x == s.adsp2137x && mode && c.guards & !s.guards == 0
+        same && mode && c.guards & !s.guards == 0
     }
 }
 
@@ -713,10 +713,8 @@ struct BlockRun {
     cbuf: bool,
     simd: bool,
     imdw: u8,
-    /// ADSP-2156x memory layout (`InternalMem::plus_layout`).
-    plus: bool,
-    /// ADSP-21371 physical SRAM bounds.
-    adsp2137x: bool,
+    /// Processor whose SRAM bounds govern `nw_ok`.
+    chip: sharc_chip::Chip,
     irptl0: u32,
     lirptl0: u32,
     gen0: u64,
@@ -742,7 +740,7 @@ impl BlockRun {
     // TRLC-LINKS: REQ-SIM-002
     /// RAM normal-word address not in an IMDW block.
     fn nw_ok(&self, a: u32) -> bool {
-        match InternalMem::nw32_for(a, self.plus, self.adsp2137x) {
+        match InternalMem::nw32_for(a, self.chip) {
             Some((b, _)) => self.imdw >> b & 1 == 0,
             None => false,
         }
@@ -940,14 +938,14 @@ impl Sharc {
     fn code_word(&mut self, pc: u32) -> Option<(u64, bool)> {
         match mem::space(pc) {
             Space::Nw => self.side.mem.read48(pc).ok().map(|w| (w, false)),
-            Space::Sw if self.cpu().has_visa() => {
+            Space::Sw if self.chip().spec().isa.has_visa => {
                 let m = &self.side.mem;
                 let first = m.read(pc, mem::Width::W16).ok()?;
                 let p1 = m.read(pc + 1, mem::Width::W16).unwrap_or(0);
                 let p2 = m.read(pc + 2, mem::Width::W16).unwrap_or(0);
                 Some((first << 32 | p1 << 16 | p2, true))
             }
-            Space::Ext if !self.core.sharc_2137x || pc < 0x0400_0000 => {
+            Space::Ext if pc < self.chip().spec().mem.ext_fetch_limit => {
                 let visa = self.ext_is_visa(pc);
                 let e = self.side.ext.as_mut()?;
                 e.code_gen()?;
@@ -1177,8 +1175,7 @@ impl Sharc {
             mode,
             guards,
             simd,
-            plus: self.side.mem.plus_layout,
-            adsp2137x: self.side.mem.adsp2137x,
+            chip: self.side.mem.chip,
         };
         let key = JitKey { n, tag, spec };
         if blk.jit.as_ref().is_some_and(|c| !key.fits(c)) {
@@ -1564,8 +1561,7 @@ impl Sharc {
             // moves the complementary register (Sn) at the next normal-word address
             simd: m1 & M1::PEYEN != 0,
             imdw,
-            plus: self.side.mem.plus_layout,
-            adsp2137x: self.side.mem.adsp2137x,
+            chip: self.side.mem.chip,
             irptl0: self.core.irptl,
             lirptl0: self.core.lirptl,
             gen0: blk.gen,
@@ -1607,8 +1603,8 @@ impl Sharc {
                 r.lend == u32::MAX || !self.leaves_loop(u.pc, self.target(u.pc, t))
             }
             Shape::XMove { addr, reg, write } => {
-                // Let move_store replicate shared DAG sources on classic SIMD cores.
-                !(write && r.simd && !r.plus && reg.is_dag()) && r.xmove_ok(self.xaddr(addr).0, reg)
+                !(write && r.simd && !r.chip.is_plus() && reg.is_dag())
+                    && r.xmove_ok(self.xaddr(addr).0, reg)
             }
             _ => true,
         }

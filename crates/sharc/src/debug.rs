@@ -115,35 +115,54 @@ pub struct RegView {
 /// How [`Debugger::load_program`] sets up the core.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Setup {
-    /// The processor, whatever the executable says; `None`: the one it was linked for.
+    /// The chip, whatever the executable says; `None`: the one it was linked for.
+    pub chip: Option<sharc_chip::Chip>,
+    /// Optional toolchain [`Cpu`] override (superseded by `chip` when set).
     pub cpu: Option<Cpu>,
-    /// The core clock in Hz; `None`: [`default_cclk`].
+    /// The core clock in Hz; `None`: [`default_cclk_for`].
     pub cclk: Option<u64>,
 }
 
 // TRLC-LINKS: REQ-SIM-043
-/// The core clock of the fastest grade of each processor: 450 MHz (ADSP-21469/21489), 266 MHz
-/// (ADSP-21371), 1 GHz (ADSP-21569).
+/// The core clock of the fastest speed grade of `chip`, from [`sharc_chip::ClockSpec`].
+pub fn default_cclk_for(chip: sharc_chip::Chip) -> u64 {
+    chip.spec().clock.default_cclk_hz
+}
+
+// TRLC-LINKS: REQ-SIM-043
+/// The core clock of the fastest speed grade of `cpu`.
 pub fn default_cclk(cpu: Cpu) -> u64 {
-    match cpu {
-        Cpu::Adsp2146x | Cpu::Adsp21489 => 450_000_000,
-        Cpu::Adsp2137x => 266_000_000,
-        Cpu::Adsp2156x => 1_000_000_000,
-    }
+    let chip =
+        sharc_chip::Chip::from_elf_flags(cpu.elf_family()).unwrap_or(sharc_chip::Chip::Adsp21469);
+    default_cclk_for(chip)
 }
 
 impl Setup {
     // TRLC-LINKS: REQ-SIM-043
-    /// A core of processor `cpu`.
-    pub fn core(self, cpu: Cpu) -> Sharc {
-        let mut s = Sharc::new(self.cclk.unwrap_or(default_cclk(cpu)));
-        if cpu != s.cpu() {
-            s.set_cpu(cpu);
-        }
-        if cpu == Cpu::Adsp2137x {
-            s.side.ext = Some(Box::new(crate::ddr2::Sdram21371::default()));
+    /// Resolved chip override from `self.chip` or `self.cpu`.
+    pub fn selected_chip(self) -> Option<sharc_chip::Chip> {
+        self.chip.or_else(|| {
+            self.cpu
+                .and_then(|c| sharc_chip::Chip::from_elf_flags(c.elf_family()))
+        })
+    }
+
+    // TRLC-LINKS: REQ-SIM-043
+    /// A core of processor `chip`.
+    pub fn core_for(self, chip: sharc_chip::Chip) -> Sharc {
+        let mut s = Sharc::new(self.cclk.unwrap_or(default_cclk_for(chip)));
+        if chip != s.chip() {
+            s.set_chip(chip);
         }
         s
+    }
+
+    // TRLC-LINKS: REQ-SIM-043
+    /// A core of processor `cpu`.
+    pub fn core(self, cpu: Cpu) -> Sharc {
+        let chip = sharc_chip::Chip::from_elf_flags(cpu.elf_family())
+            .unwrap_or(sharc_chip::Chip::Adsp21469);
+        self.core_for(chip)
     }
 }
 
@@ -196,22 +215,24 @@ impl Debugger {
         self.load_program_with_dxe_options(bytes, &elf::dxe::Options::default())
     }
 
-    /// Load with explicit CCES reservation/device declarations. Open ELF is unchanged.
-    /// A CCES device declaration must agree with the debugger's device selection.
+    // TRLC-LINKS: REQ-SIM-043
+    /// Load with explicit DXE reservation/device declarations. Open ELF is unchanged.
+    /// A DXE device declaration must agree with the debugger's chip selection.
     pub fn load_program_with_dxe_options(
         &mut self,
         bytes: &[u8],
         options: &elf::dxe::Options,
     ) -> Result<(), String> {
         let dxe = bytes.get(18..20) == Some(&[0x85, 0]);
+        let setup_chip = self.setup.selected_chip();
         let o = if dxe {
-            if self.setup.cpu.zip(options.cpu).is_some_and(|(a, b)| a != b) {
+            if setup_chip.zip(options.chip).is_some_and(|(a, b)| a != b) {
                 return Err("conflicting DXE device selections".into());
             }
             elf::dxe::parse(
                 bytes,
                 &elf::dxe::Options {
-                    cpu: self.setup.cpu.or(options.cpu),
+                    chip: setup_chip.or(options.chip),
                     no_init: options.no_init.clone(),
                     zero_fill: options.zero_fill.clone(),
                     entry: options.entry,
@@ -220,11 +241,11 @@ impl Debugger {
         } else {
             elf::parse(bytes)?
         };
-        let now = self.sim.cpu();
-        let cpu = self.setup.cpu.or(elf::cpu_of(&o)).unwrap_or(now);
+        let now = self.sim.chip();
+        let chip = setup_chip.or(elf::chip_of(&o)).unwrap_or(now);
         // Keep the old session intact until the replacement has validated and loaded.
-        let mut replacement = (cpu != now).then(|| {
-            let mut sim = self.setup.core(cpu);
+        let mut replacement = (chip != now).then(|| {
+            let mut sim = self.setup.core_for(chip);
             sim.strict = self.sim.strict;
             sim
         });
@@ -574,7 +595,7 @@ impl Debugger {
         ]
         .iter()
         // (the SHARC+ core has no LIRPTL, PRM 4-73)
-        .filter(|&&u| u != Ureg::LIRPTL || self.sim.cpu() != Cpu::Adsp2156x)
+        .filter(|&&u| u != Ureg::LIRPTL || self.sim.chip().spec().isa.has_lirptl)
         .map(|&u| w32_view(u.to_string(), self.sim.reg(u)))
         .collect();
         st.push(RegView {

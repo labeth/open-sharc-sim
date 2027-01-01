@@ -1,6 +1,6 @@
-//! CCES fixtures are local inputs, never checked in.
-use sharc::{debug::Debugger, elf, NullBus, Sharc};
-use sharc_isa::target::Cpu;
+// ENGMODEL-OWNER-UNIT: FU-SHARC
+//! Synthetic ELF32 DXE tests (CCES fixtures are local inputs, never checked in).
+use sharc::{debug::Debugger, elf, Chip, NullBus, Sharc};
 
 #[test]
 #[ignore = "requires local default-link CCES fixture DXE_DEFAULT"]
@@ -10,7 +10,7 @@ fn default_link_probe() {
     let original = elf::parse(&b).unwrap();
     assert_eq!(original.entry, 0);
     let mut s = Sharc::new(96_000_000);
-    s.set_cpu(Cpu::Adsp2137x);
+    s.set_chip(Chip::Adsp21371);
     assert!(elf::load_elf(&mut s, &b)
         .unwrap_err()
         .contains("no entry point"));
@@ -157,7 +157,7 @@ fn data_widths_symbols_and_debugger() {
         assert_eq!(o.symbols[1].value, 0x90000);
         let mut d = Debugger::new(Sharc::new(96_000_000));
         d.load_program(&b).unwrap();
-        assert_eq!(d.sim.cpu(), Cpu::Adsp2137x);
+        assert_eq!(d.sim.chip(), Chip::Adsp21371);
         assert_eq!(
             d.sim
                 .side
@@ -191,9 +191,9 @@ fn rejects_ambiguous_and_malformed_images() {
         assert!(elf::parse(&bad).is_err(), "header offset {p}");
     }
     let mut d = Debugger::new(Sharc::new(96_000_000));
-    d.setup.cpu = Some(Cpu::Adsp2146x);
+    d.setup.chip = Some(Chip::Adsp21469);
     assert!(d.load_program(&b).is_err());
-    assert_eq!(d.sim.cpu(), Cpu::Adsp2146x);
+    assert_eq!(d.sim.chip(), Chip::Adsp21469);
 }
 
 #[test]
@@ -211,7 +211,7 @@ fn nobits_requires_explicit_initialization_policy() {
             options.no_init.push(3);
         }
         let mut s = Sharc::new(96_000_000);
-        s.set_cpu(Cpu::Adsp2137x);
+        s.set_chip(Chip::Adsp21371);
         s.side.mem.write(0xb8000, Width::W32, 0x12345678).unwrap();
         elf::dxe::load(&mut s, &b, &options).unwrap();
         assert_eq!(
@@ -239,7 +239,7 @@ fn invalid_destination_does_not_partially_load() {
         u32::from_le_bytes(b[116 + 6 * 40 + 16..116 + 6 * 40 + 20].try_into().unwrap()) as usize;
     put(&mut b, sym + 36, 0xb4000);
     let mut s = Sharc::new(96_000_000);
-    s.set_cpu(Cpu::Adsp2137x);
+    s.set_chip(Chip::Adsp21371);
     s.side
         .mem
         .write(0x90000, sharc::mem::Width::W48, 0x123456789abc)
@@ -254,11 +254,16 @@ fn invalid_destination_does_not_partially_load() {
 #[test]
 fn rejected_dxe_preserves_debugger_session_across_device_switch() {
     use sharc::mem::Width;
-    for cpu in [Cpu::Adsp2137x, Cpu::Adsp2146x, Cpu::Adsp2156x] {
+    for chip in [
+        Chip::Adsp21371,
+        Chip::Adsp21469,
+        Chip::Adsp21489,
+        Chip::Adsp21569,
+    ] {
         let good = fixture(false, 5);
         let mut d = Debugger::new(Sharc::new(96_000_000));
         d.load_program(&good).unwrap();
-        d.sim.set_cpu(cpu);
+        d.sim.set_chip(chip);
         d.sim.strict = true;
         d.sim.core.pc = 0x90022;
         d.sim.side.cycles = 1234;
@@ -276,7 +281,7 @@ fn rejected_dxe_preserves_debugger_session_across_device_switch() {
         assert!(elf::parse(&bad).is_ok());
         let error = d.load_program(&bad).unwrap_err();
         assert!(error.contains("no entry point"), "{error}");
-        assert_eq!(d.sim.cpu(), cpu);
+        assert_eq!(d.sim.chip(), chip);
         assert_eq!(d.sim.core.pc, 0x90022);
         assert!(d.sim.strict);
         assert_eq!(d.sim.side.now(), before_time);
@@ -290,7 +295,7 @@ fn rejected_dxe_preserves_debugger_session_across_device_switch() {
         assert!(d.sim.breakpoints.contains(&0x90022));
         // A subsequent valid load still switches to the image's device and keeps breakpoints.
         d.load_program(&good).unwrap();
-        assert_eq!(d.sim.cpu(), Cpu::Adsp2137x);
+        assert_eq!(d.sim.chip(), Chip::Adsp21371);
         assert!(d.sim.breakpoints.contains(&0x90022));
     }
 }
@@ -302,7 +307,7 @@ fn resident_images_reach_main() {
     for (key, reservations) in [("DXE_DSP1", vec![reservation]), ("DXE_DSP2", vec![])] {
         let bytes = std::fs::read(std::env::var(key).expect(key)).unwrap();
         let options = elf::dxe::Options {
-            cpu: None,
+            chip: None,
             no_init: reservations,
             ..Default::default()
         };
@@ -319,7 +324,7 @@ fn resident_images_reach_main() {
             d.setup.cclk = Some(96_000_000);
             d.sim.strict = true;
             d.load_program_with_dxe_options(&bytes, &options).unwrap();
-            assert_eq!(d.sim.cpu(), Cpu::Adsp2137x);
+            assert_eq!(d.sim.chip(), Chip::Adsp21371);
             assert_eq!(d.sim.core.pc, o.entry);
             assert_eq!(d.info.as_ref().unwrap().lookup_symbol("_main"), Some(main));
             if reset {
@@ -343,7 +348,7 @@ fn resident_images_reach_main() {
         assert!(elf::dxe::parse(
             &bytes,
             &elf::dxe::Options {
-                cpu: Some(Cpu::Adsp2146x),
+                chip: Some(Chip::Adsp21469),
                 no_init: options.no_init.clone(),
                 ..Default::default()
             }
