@@ -2,9 +2,10 @@
 //! Command-line tools of the simulator. `sharc-dis` disassembles SHARC and SHARC+ code (ISA and
 //! VISA) from raw images in the formats the ADI tools and boot streams use.
 
+use sharc_chip::Chip;
 use sharc_isa::target::Cpu;
 
-pub mod adsp21371;
+pub mod board;
 
 // TRLC-LINKS: REQ-SIM-090
 /// The processor of a `-mcpu=NAME` option (the toolchain's names: the family or a part number of
@@ -15,6 +16,27 @@ pub fn mcpu(arg: &str) -> Option<Result<Cpu, String>> {
         let known = Cpu::ALL.map(Cpu::name).join(", ");
         format!("unknown processor '{name}' (-mcpu= takes {known})")
     }))
+}
+
+// TRLC-LINKS: REQ-SIM-090
+/// The simulated chip of a `-mcpu=NAME` option (any part or family in `sharc-chip`);
+/// `None` for another option, an error for an unknown processor.
+pub fn mchip(arg: &str) -> Option<Result<Chip, String>> {
+    let name = arg.strip_prefix("-mcpu=")?;
+    Some(Chip::parse(name).ok_or_else(|| {
+        let known = Chip::ALL.map(|c| c.spec().mcpu_name).join(", ");
+        format!("unknown processor '{name}' (-mcpu= takes {known})")
+    }))
+}
+
+// TRLC-LINKS: REQ-SIM-090
+/// Map a simulated [`Chip`] to the closest [`sharc_isa::target::Cpu`] known to `sharc-isa`.
+pub fn isa_cpu(chip: Chip) -> Cpu {
+    Cpu::parse(chip.spec().mcpu_name).unwrap_or(if chip.is_plus() {
+        Cpu::Adsp2156x
+    } else {
+        Cpu::Adsp2146x
+    })
 }
 
 // ENGMODEL-LINKS: FLOW-SHARC-TOOLS
@@ -61,6 +83,17 @@ mod tests {
         assert_eq!(mcpu("-mcpu=ADSP-21469"), Some(Ok(Cpu::Adsp2146x)));
         assert!(mcpu("-mcpu=z80").is_some_and(|r| r.is_err()));
         assert_eq!(mcpu("-m"), None);
+    }
+
+    // TRLC-LINKS: REQ-SIM-090
+    #[test]
+    fn mchip_names() {
+        assert_eq!(mchip("-mcpu=adsp-21371"), Some(Ok(Chip::Adsp21371)));
+        assert_eq!(mchip("-mcpu=adsp-21469"), Some(Ok(Chip::Adsp21469)));
+        assert_eq!(mchip("-mcpu=adsp-21489"), Some(Ok(Chip::Adsp21489)));
+        assert_eq!(mchip("-mcpu=adsp-21569"), Some(Ok(Chip::Adsp21569)));
+        assert!(mchip("-mcpu=z80").is_some_and(|r| r.is_err()));
+        assert_eq!(mchip("-m"), None);
     }
 
     // TRLC-LINKS: REQ-SIM-090

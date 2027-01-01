@@ -8,6 +8,7 @@ version.workspace = true
 [dependencies]
 adsp2146x = { path = "../adsp2146x" }
 sim-core = { path = "../sim-core" }
+sharc-chip = { path = "../sharc-chip" }
 sharc-isa = { path = "../../../open-sharc-toolchain/crates/sharc-isa" }
 sharc = { path = "../sharc" }
 

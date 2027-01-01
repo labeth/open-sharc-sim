@@ -16,21 +16,23 @@
 //! ```
 //!
 //! The input is raw code; `sharc-objdump -d` of the toolchain disassembles ELF files.
+use sharc_chip::Chip;
 use sharc_isa::target::{decode, Cpu};
 use sharc_isa::Space;
-use sharc_tools::{mcpu, unpack_be48, unpack_le16, unpack_le32p};
+use sharc_tools::{isa_cpu, mchip, unpack_be48, unpack_le16, unpack_le32p};
 use std::io::Read;
 
 // TRLC-LINKS: REQ-SIM-090
 fn usage() -> ! {
     eprintln!(
-        "usage: sharc-dis [-mcpu=adsp-2146x|adsp-2137x|adsp-2156x] [-f hex|be48|le32p|le16] [-v] [-a addr] [-s skip] [-n count] [-r] [file]"
+        "usage: sharc-dis [-mcpu=adsp-21371|adsp-21469|adsp-21489|adsp-21569] [-f hex|be48|le32p|le16] [-v] [-a addr] [-s skip] [-n count] [-r] [file]"
     );
     std::process::exit(2)
 }
 
 /// Command-line options.
 struct Opts {
+    chip: Chip,
     cpu: Cpu,
     fmt: String,
     visa: bool,
@@ -47,6 +49,7 @@ impl Opts {
     /// Parse the command line (usage and exit on an error).
     fn parse() -> Opts {
         let mut o = Opts {
+            chip: Chip::default(),
             cpu: Cpu::default(),
             fmt: "hex".to_string(),
             visa: false,
@@ -81,8 +84,11 @@ impl Opts {
             }
             "-s" => self.skip = val().parse().unwrap_or_else(|_| usage()),
             "-n" => self.count = val().parse().unwrap_or_else(|_| usage()),
-            _ => match mcpu(opt) {
-                Some(Ok(c)) => self.cpu = c,
+            _ => match mchip(opt) {
+                Some(Ok(c)) => {
+                    self.chip = c;
+                    self.cpu = isa_cpu(c);
+                }
                 Some(Err(e)) => {
                     eprintln!("sharc-dis: {e}");
                     std::process::exit(2)
@@ -218,6 +224,10 @@ fn print_isa(words: &[u64], o: &Opts) {
 // ENGMODEL-LINKS: IF-TOOLS-CLI
 fn main() {
     let o = Opts::parse();
+    if o.visa && !o.chip.spec().isa.has_visa {
+        eprintln!("sharc-dis: {} does not support VISA", o.chip);
+        std::process::exit(2);
+    }
     let bytes = read_input(&o.file, o.skip);
     let (words, parcels) = unpack(&o.fmt, &bytes, o.visa);
     if o.visa {

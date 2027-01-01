@@ -616,6 +616,7 @@ dependencies = [
  "sharc",
  "sharc-as",
  "sharc-cc",
+ "sharc-chip",
  "sharc-isa",
  "sim-core",
 ]

@@ -6,10 +6,10 @@
 //! sharc-dbg --dap-stdio [PROGRAM.elf]   DAP server on stdin/stdout (VS Code "debugServer")
 //! sharc-dbg --dap-port N [PROGRAM.elf]  DAP server on TCP port N (one session)
 //! sharc-dbg --profile [--cycles N] [--block-ivt IDX] [--folded FILE] PROGRAM.elf
-//! options: -mcpu=adsp-2146x|adsp-2137x|adsp-21489|adsp-2156x (default: the processor the ELF file was linked for),
-//! --cclk HZ (default 450000000 on the ADSP-2146x, 266000000 on the ADSP-2137x, 1000000000 on the ADSP-2156x), --exact
-//! (undefined behaviour stops the run: undefined opcodes and the PGR's loop rules, see
-//! `sharc::exec::LoopRule`; otherwise they are warnings)
+//! options: -mcpu=adsp-21371|adsp-21469|adsp-21489|adsp-21569 (default: the processor the ELF
+//! file was linked for), --cclk HZ (default: chip speed grade), --board / --clkin HZ (attach
+//! classic on-chip peripherals), --exact (undefined behaviour stops the run: undefined opcodes
+//! and the PGR's loop rules, see `sharc::exec::LoopRule`; otherwise they are warnings)
 //! ```
 //!
 //! `--block-ivt IDX`: the interrupt that starts an audio block, by its position in the
@@ -17,7 +17,7 @@
 //!
 //! CLI commands: `b LOC` (file:line, function, 0xaddr), `del`, `c [cycles]`, `s` (line),
 //! `n` (over), `si` (instruction), `finish`, `bt`, `regs [group]`, `p EXPR`, `set REG VALUE`,
-//! `x ADDR [N] [VIEW]`, `disas [ADDR] [N]`, `prof` (profile since start), `q`.
+//! `x ADDR [N] [VIEW]`, `disas [ADDR] [N]`, `io`, `prof` (profile since start), `q`.
 //!
 //! `x` shows N units from ADDR (a number or a symbol) as VIEW: `w8` (ADSP-2156x byte addresses),
 //! `w16`, `w32`, `w40` (native 40-bit data), `w48`, `w64`, `f40` (a 40-bit `double` in two
@@ -30,22 +30,35 @@ use sharc::memview::View;
 use sharc::profile::Profiler;
 use sharc::regs::ivt;
 use sharc::{NullBus, SharcBus};
-use sharc_isa::target::Cpu;
-use sharc_tools::adsp21371::{Board, Link};
-use sharc_tools::mcpu;
+use sharc_chip::Chip;
+use sharc_tools::board::{Board, Link, DEFAULT_CLKIN_HZ};
+use sharc_tools::mchip;
 use std::io::{self, BufRead, Write};
 use std::sync::{Arc, Mutex};
 
+// TRLC-LINKS: REQ-SIM-043
 fn usage() -> ! {
-    eprintln!("usage: sharc-dbg [-mcpu=adsp-2146x|adsp-2137x|adsp-21489|adsp-2156x] [--dap-stdio | --dap-port N | --profile] [--cycles N] [--block-ivt IDX] [--folded FILE] [--cclk HZ] [--exact] [--entry PC] [--no-init SECTION_INDEX] [--zero-fill SECTION_INDEX] [--spi-boot STREAM.ldr] [--spi-hz HZ] [PROGRAM.elf|PROGRAM.dxe]");
+    eprintln!(
+        "usage: sharc-dbg [-mcpu=adsp-21371|adsp-21469|adsp-21489|adsp-21569] \
+         [--dap-stdio | --dap-port N | --profile] [--cycles N] [--block-ivt IDX] \
+         [--folded FILE] [--cclk HZ] [--board] [--clkin HZ] [--exact] [--entry PC] \
+         [--no-init SECTION_INDEX] [--zero-fill SECTION_INDEX] \
+         [--spi-boot STREAM.ldr] [--spi-hz HZ] [PROGRAM.elf|PROGRAM.dxe]"
+    );
     std::process::exit(2)
 }
 
+// TRLC-LINKS: REQ-SIM-043
 fn num(s: &str) -> Option<u64> {
     match s.strip_prefix("0x") {
         Some(h) => u64::from_str_radix(h, 16).ok(),
         None => s.parse().ok(),
     }
+}
+
+// TRLC-LINKS: REQ-SIM-043
+fn nonzero_hz(v: &mut dyn FnMut() -> String) -> u64 {
+    num(&v()).filter(|&n| n > 0).unwrap_or_else(|| usage())
 }
 
 /// Command-line options.
@@ -57,6 +70,8 @@ struct Opts {
     folded: Option<String>,
     setup: Setup,
     prog: Option<String>,
+    board: bool,
+    clkin_hz: u64,
     boot: Option<String>,
     spi_hz: Option<u64>,
     dxe: sharc::elf::dxe::Options,
@@ -65,6 +80,7 @@ struct Opts {
 
 impl Opts {
     // ENGMODEL-LINKS: IF-TOOLS-CLI
+    // TRLC-LINKS: REQ-SIM-043
     /// Parse the command line (usage and exit on an error).
     fn parse() -> Opts {
         let mut o = Opts {
@@ -75,6 +91,8 @@ impl Opts {
             folded: None,
             setup: Setup::default(),
             prog: None,
+            board: false,
+            clkin_hz: DEFAULT_CLKIN_HZ,
             boot: None,
             spi_hz: None,
             dxe: Default::default(),
@@ -87,23 +105,31 @@ impl Opts {
                 o.valued(&a, &mut v);
             }
         }
-        if o.boot.is_none() && o.spi_hz.is_some() {
-            usage();
-        }
-        if o.boot.is_some() {
-            if o.prog.is_some() || o.setup.cpu.is_some_and(|cpu| cpu != Cpu::Adsp2137x) {
-                usage();
-            }
-            o.setup.cpu = Some(Cpu::Adsp2137x);
-        }
+        o.validate();
         o
     }
 
+    // TRLC-LINKS: REQ-SIM-043
+    fn validate(&mut self) {
+        if self.boot.is_none() && self.spi_hz.is_some() {
+            usage();
+        }
+        if self.boot.is_some() {
+            let plus = self.setup.selected_chip().is_some_and(Chip::is_plus);
+            if self.prog.is_some() || plus {
+                usage();
+            }
+            self.board = true;
+        }
+    }
+
+    // TRLC-LINKS: REQ-SIM-043
     /// Take an option without a value or the program; false for anything else.
     fn flag(&mut self, a: &str) -> bool {
         match a {
             "--dap-stdio" => self.mode = "dap",
             "--profile" => self.mode = "profile",
+            "--board" => self.board = true,
             "--exact" => self.exact = true,
             s if !s.starts_with('-') => self.prog = Some(s.to_string()),
             _ => return false,
@@ -111,8 +137,17 @@ impl Opts {
         true
     }
 
+    // TRLC-LINKS: REQ-SIM-043
     /// Take an option with a value (usage for an unknown option).
     fn valued(&mut self, a: &str, v: &mut dyn FnMut() -> String) {
+        if self.valued_run(a, v) || self.valued_board_dxe(a, v) {
+            return;
+        }
+        self.chip_opt(a);
+    }
+
+    // TRLC-LINKS: REQ-SIM-043
+    fn valued_run(&mut self, a: &str, v: &mut dyn FnMut() -> String) -> bool {
         match a {
             "--dap-port" => {
                 self.mode = "tcp";
@@ -121,16 +156,26 @@ impl Opts {
             "--cycles" => self.cycles = num(&v()).unwrap_or_else(|| usage()),
             "--block-ivt" => self.block = Some(num(&v()).unwrap_or_else(|| usage()) as u8),
             "--folded" => self.folded = Some(v()),
-            "--spi-boot" => self.boot = Some(v()),
-            "--spi-hz" => {
-                self.spi_hz = Some(num(&v()).filter(|&n| n > 0).unwrap_or_else(|| usage()))
+            "--cclk" => self.setup.cclk = Some(nonzero_hz(v)),
+            _ => return false,
+        }
+        true
+    }
+
+    // TRLC-LINKS: REQ-SIM-043
+    fn valued_board_dxe(&mut self, a: &str, v: &mut dyn FnMut() -> String) -> bool {
+        match a {
+            "--clkin" => {
+                self.board = true;
+                self.clkin_hz = nonzero_hz(v);
             }
+            "--spi-boot" => self.boot = Some(v()),
+            "--spi-hz" => self.spi_hz = Some(nonzero_hz(v)),
             "--entry" => {
-                self.dxe.entry = Some(
-                    num(&v())
-                        .and_then(|n| u32::try_from(n).ok())
-                        .unwrap_or_else(|| usage()),
-                )
+                let pc = num(&v())
+                    .and_then(|n| u32::try_from(n).ok())
+                    .unwrap_or_else(|| usage());
+                self.dxe.entry = Some(pc);
             }
             "--zero-fill" => self
                 .dxe
@@ -140,17 +185,16 @@ impl Opts {
                 .dxe
                 .no_init
                 .push(v().parse().unwrap_or_else(|_| usage())),
-            "--cclk" => {
-                self.setup.cclk = Some(num(&v()).filter(|&n| n > 0).unwrap_or_else(|| usage()))
-            }
-            _ => self.cpu(a),
+            _ => return false,
         }
+        true
     }
 
+    // TRLC-LINKS: REQ-SIM-043
     /// Take `-mcpu=` (usage for an unknown option).
-    fn cpu(&mut self, a: &str) {
-        match mcpu(a) {
-            Some(Ok(c)) => self.setup.cpu = Some(c),
+    fn chip_opt(&mut self, a: &str) {
+        match mchip(a) {
+            Some(Ok(c)) => self.setup.chip = Some(c),
             Some(Err(e)) => {
                 eprintln!("sharc-dbg: {e}");
                 std::process::exit(2)
@@ -160,38 +204,49 @@ impl Opts {
     }
 }
 
+// TRLC-LINKS: REQ-SIM-043
 /// A debugger for the program of the options, loaded: on the processor of `-mcpu=`, else the
 /// one the program was linked for.
 fn debugger(o: &Opts) -> Debugger {
-    let mut core = o.setup.core(o.setup.cpu.unwrap_or_default());
+    let mut core = o
+        .setup
+        .core_for(o.setup.selected_chip().unwrap_or_default());
     core.strict = o.exact;
     let mut dbg = Debugger::new(core);
     dbg.setup = o.setup;
     if let Some(p) = &o.prog {
-        let b = std::fs::read(p).unwrap_or_else(|e| {
-            eprintln!("{p}: {e}");
-            std::process::exit(1)
-        });
-        let built = sharc::elf::parse(&b)
-            .ok()
-            .and_then(|x| sharc::elf::cpu_of(&x));
-        if let (Some(cpu), Some(b)) = (o.setup.cpu, built.filter(|&b| Some(b) != o.setup.cpu)) {
-            eprintln!("warning: {p} was linked for {b}, running it on {cpu} (-mcpu=)");
-        }
-        if let Err(e) = dbg.load_program_with_dxe_options(&b, &o.dxe) {
-            eprintln!("{p}: {e}");
-            std::process::exit(1);
-        }
+        load_file(&mut dbg, p, o);
     }
     dbg
 }
 
+// TRLC-LINKS: REQ-SIM-043
+fn load_file(dbg: &mut Debugger, p: &str, o: &Opts) {
+    let b = std::fs::read(p).unwrap_or_else(|e| {
+        eprintln!("{p}: {e}");
+        std::process::exit(1)
+    });
+    let built = sharc::elf::parse(&b)
+        .ok()
+        .and_then(|x| sharc::elf::chip_of(&x));
+    let wanted = o.setup.selected_chip();
+    if let (Some(want), Some(found)) = (wanted, built.filter(|&found| Some(found) != wanted)) {
+        eprintln!("warning: {p} was linked for {found}, running it on {want} (-mcpu=)");
+    }
+    if let Err(e) = dbg.load_program_with_dxe_options(&b, &o.dxe) {
+        eprintln!("{p}: {e}");
+        std::process::exit(1);
+    }
+}
+
+// TRLC-LINKS: REQ-SIM-040
 /// Serve DAP on stdin/stdout.
 fn dap_stdio(mut t: Session) {
     let mut srv = DapServer::new(io::stdout());
     srv.serve(&mut t, io::stdin()).unwrap();
 }
 
+// TRLC-LINKS: REQ-SIM-040
 /// Serve one DAP session on a TCP port.
 fn dap_tcp(mut t: Session, port: u16) {
     let l = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
@@ -201,21 +256,24 @@ fn dap_tcp(mut t: Session, port: u16) {
     srv.serve(&mut t, s).unwrap();
 }
 
+// TRLC-LINKS: REQ-SIM-040
 /// The simulator's index of the interrupt at position `n` of the processor's vector table.
-fn ivt_index(cpu: Cpu, n: u8) -> u8 {
-    match cpu {
-        Cpu::Adsp2146x | Cpu::Adsp2137x | Cpu::Adsp21489 => n,
-        Cpu::Adsp2156x => *ivt::PLUS_TABLE
+fn ivt_index(chip: Chip, n: u8) -> u8 {
+    if chip.is_plus() {
+        *ivt::PLUS_TABLE
             .get(usize::from(n))
-            .unwrap_or_else(|| usage()),
+            .unwrap_or_else(|| usage())
+    } else {
+        n
     }
 }
 
+// TRLC-LINKS: REQ-SIM-040
 /// Run the program under the profiler and print (and write the folded stacks of) the profile.
 fn profile(mut session: Session, o: Opts) {
     let dbg = &mut session.d;
     let info = dbg.info.clone();
-    let block = o.block.map(|n| ivt_index(dbg.sim.cpu(), n));
+    let block = o.block.map(|n| ivt_index(dbg.sim.chip(), n));
     let p = Profiler::attach(&mut dbg.sim, info.clone(), block);
     let x = dbg
         .sim
@@ -233,27 +291,19 @@ fn profile(mut session: Session, o: Opts) {
 }
 
 // ENGMODEL-LINKS: IF-TOOLS-CLI
+// TRLC-LINKS: REQ-SIM-043
 fn main() {
     let mut o = Opts::parse();
     let mut d = debugger(&o);
-    let mut board = attach(&mut d);
+    let mut board = attach(&mut d, o.board, o.clkin_hz);
     if let Some(path) = &o.boot {
-        let result = std::fs::read(path)
-            .map_err(|e| e.to_string())
-            .and_then(|bytes| {
-                board
-                    .as_mut()
-                    .unwrap()
-                    .boot_spi(&mut d.sim, &bytes, o.spi_hz.unwrap_or(20_000_000))
-            });
-        if let Err(e) = result {
-            eprintln!("{path}: {e}");
-            std::process::exit(1);
-        }
+        run_spi_boot(&mut d, board.as_mut().unwrap(), path, o.spi_hz);
     }
     let dbg = Session {
         d,
         board,
+        use_board: o.board,
+        clkin_hz: o.clkin_hz,
         prof: None,
         dxe: std::mem::take(&mut o.dxe),
     };
@@ -265,6 +315,18 @@ fn main() {
     }
 }
 
+// TRLC-LINKS: REQ-SIM-015
+fn run_spi_boot(d: &mut Debugger, board: &mut Board, path: &str, spi_hz: Option<u64>) {
+    let result = std::fs::read(path)
+        .map_err(|e| e.to_string())
+        .and_then(|bytes| board.boot_spi(&mut d.sim, &bytes, spi_hz.unwrap_or(20_000_000)));
+    if let Err(e) = result {
+        eprintln!("{path}: {e}");
+        std::process::exit(1);
+    }
+}
+
+// TRLC-LINKS: REQ-SIM-043
 fn show_stop(d: &mut Debugger, h: &Halt) {
     let pc = d.sim.core.pc;
     let (f, file, line) = d.where_is(pc);
@@ -285,14 +347,18 @@ fn show_stop(d: &mut Debugger, h: &Halt) {
 struct Session {
     d: Debugger,
     board: Option<Box<Board>>,
+    use_board: bool,
+    clkin_hz: u64,
     dxe: sharc::elf::dxe::Options,
     prof: Option<Arc<Mutex<Profiler>>>,
 }
 
-fn attach(d: &mut Debugger) -> Option<Box<Board>> {
-    (d.sim.cpu() == Cpu::Adsp2137x).then(|| Box::new(Board::new(&mut d.sim, 16_000_000)))
+// TRLC-LINKS: REQ-SIM-043
+fn attach(d: &mut Debugger, enabled: bool, clkin_hz: u64) -> Option<Box<Board>> {
+    (enabled && !d.sim.chip().is_plus()).then(|| Box::new(Board::new(&mut d.sim, clkin_hz)))
 }
 
+// TRLC-LINKS: REQ-SIM-043
 fn bus<'a>(board: &'a mut Option<Box<Board>>, empty: &'a mut NullBus) -> &'a mut dyn SharcBus {
     match board {
         Some(b) => b.as_mut(),
@@ -314,7 +380,7 @@ impl DapTarget for Session {
     fn launch(&mut self, program: &str) -> Result<(), String> {
         let bytes = std::fs::read(program).map_err(|e| format!("{program}: {e}"))?;
         self.d.load_program_with_dxe_options(&bytes, &self.dxe)?;
-        self.board = attach(&mut self.d);
+        self.board = attach(&mut self.d, self.use_board, self.clkin_hz);
         Ok(())
     }
 }
@@ -343,6 +409,7 @@ const CMDS: &[(&str, Cmd)] = &[
     ("prof", cmd_prof),
 ];
 
+// TRLC-LINKS: REQ-SIM-043
 /// The interactive CLI.
 fn cli(mut s: Session) {
     let stdin = io::stdin();
@@ -360,11 +427,15 @@ fn cli(mut s: Session) {
         }
         match CMDS.iter().find(|c| c.0 == cmd) {
             Some(c) => (c.1)(&mut s, &w),
-            None => println!("commands: b LOC, del, c [N], s, n, si, finish, bt, regs [group], p EXPR, set R V, x ADDR [N] [w8|w16|w32|w40|w48|w64|f40], disas [ADDR] [N], io, prof, q"),
+            None => println!(
+                "commands: b LOC, del, c [N], s, n, si, finish, bt, regs [group], p EXPR, \
+                 set R V, x ADDR [N] [w8|w16|w32|w40|w48|w64|f40], disas [ADDR] [N], io, prof, q"
+            ),
         }
     }
 }
 
+// TRLC-LINKS: REQ-SIM-043
 /// `b LOC`: a breakpoint at file:line, an address or a function.
 fn cmd_break(s: &mut Session, w: &[&str]) {
     let Some(loc) = w.get(1) else { return };
@@ -390,6 +461,7 @@ fn cmd_break(s: &mut Session, w: &[&str]) {
     }
 }
 
+// TRLC-LINKS: REQ-SIM-043
 /// `del`: remove all breakpoints.
 fn cmd_del(s: &mut Session, _w: &[&str]) {
     s.d.line_bps.clear();
@@ -397,62 +469,93 @@ fn cmd_del(s: &mut Session, _w: &[&str]) {
     s.d.set_address_breakpoints(&[]);
 }
 
+// TRLC-LINKS: REQ-SIM-043
 /// Drive external signals while the core is stopped. Clock and pin changes
 /// use the current virtual time; `c` advances both the CPU and peripherals.
 fn cmd_io(s: &mut Session, w: &[&str]) {
-    use adsp2146x::{AudioClockPins, ExtAudioClock, Port};
     let Some(b) = s.board.as_mut() else {
-        println!("io requires ADSP-21371");
+        println!("io requires a board (pass --board, --clkin HZ, or --spi-boot)");
         return;
     };
-    let side = &mut s.d.sim.side;
-    let now = side.now();
-    let mut link = Link(side, &mut b.peers);
     let args = w
         .iter()
         .skip(2)
         .map(|v| u32::try_from(num(v)?).ok())
         .collect::<Option<Vec<_>>>();
-    match (w.get(1).copied(), args.as_deref()) {
-        (Some("status"), Some([])) => println!(
+    let Some(args) = args else {
+        print_io_help();
+        return;
+    };
+    if !dispatch_io(b, &mut s.d.sim.side, w.get(1).copied(), &args) {
+        print_io_help();
+    }
+}
+
+// TRLC-LINKS: REQ-SIM-043
+fn print_io_help() {
+    println!("io status | log | dai PIN LEVEL | clock FS CLK HZ BITS | ds LEVEL | spi WORD");
+}
+
+// TRLC-LINKS: REQ-SIM-043
+fn dispatch_io(
+    b: &mut Board,
+    side: &mut sharc::mem::CoreSide,
+    sub: Option<&str>,
+    args: &[u32],
+) -> bool {
+    let now = side.now();
+    let mut link = Link(side, &mut b.peers);
+    match (sub, args) {
+        (Some("status"), []) => println!(
             "{now} ps, CCLK {} Hz, {} unimplemented; {}",
             link.0.clock.hz,
             b.chip.unimpl_count(),
             b.chip.clock_report()
         ),
-        (Some("log"), Some([])) => {
+        (Some("log"), []) => {
             for e in b.chip.take_log() {
                 println!("{} ps: {}", e.at, e.msg);
             }
         }
-        (Some("dai"), Some(&[pin @ 1..=20, level @ 0..=1])) => b.chip.set_pin(
-            (Port::Dai, u8::try_from(pin).unwrap()),
-            level != 0,
-            &mut link,
-        ),
-        (Some("clock"), Some(&[fs @ 1..=20, clk @ 1..=20, hz, bits @ 1..=65536]))
+        (Some("ds"), &[level @ 0..=1]) => b.chip.spi_set_ds(0, level != 0, &mut link),
+        (Some("spi"), &[word]) => {
+            println!("{:#010x}", b.chip.spi_slave_xfer(0, (word, 32), &mut link))
+        }
+        _ => return dispatch_io_pins(&mut b.chip, &mut link, now, sub, args),
+    }
+    true
+}
+
+// TRLC-LINKS: REQ-SIM-043
+fn dispatch_io_pins(
+    chip: &mut adsp2146x::Adsp2146x,
+    link: &mut Link<'_>,
+    now: sim_core::Ps,
+    sub: Option<&str>,
+    args: &[u32],
+) -> bool {
+    use adsp2146x::{AudioClockPins, ExtAudioClock, Port};
+    match (sub, args) {
+        (Some("dai"), &[pin @ 1..=20, level @ 0..=1]) => {
+            chip.set_pin((Port::Dai, pin as u8), level != 0, link);
+            true
+        }
+        (Some("clock"), &[fs @ 1..=20, clk @ 1..=20, hz, bits @ 1..=65536])
             if fs != clk && hz <= 1_000_000 =>
         {
             let clock = (hz != 0).then(|| ExtAudioClock::from_rate(now, hz.into(), bits));
-            b.chip.set_audio_clock(
-                AudioClockPins {
-                    fs: u8::try_from(fs).unwrap(),
-                    clk: Some(u8::try_from(clk).unwrap()),
-                },
-                clock,
-                &mut link,
-            );
+            let pins = AudioClockPins {
+                fs: fs as u8,
+                clk: Some(clk as u8),
+            };
+            chip.set_audio_clock(pins, clock, link);
+            true
         }
-        (Some("ds"), Some(&[level @ 0..=1])) => b.chip.spi_set_ds(0, level != 0, &mut link),
-        (Some("spi"), Some(&[word])) => {
-            println!("{:#010x}", b.chip.spi_slave_xfer(0, (word, 32), &mut link))
-        }
-        _ => {
-            println!("io status | log | dai PIN LEVEL | clock FS CLK HZ BITS | ds LEVEL | spi WORD")
-        }
+        _ => false,
     }
 }
 
+// TRLC-LINKS: REQ-SIM-043
 /// `c [N]`: continue (for at most N cycles).
 fn cmd_cont(s: &mut Session, w: &[&str]) {
     let n = w.get(1).and_then(|s| num(s)).unwrap_or(u64::MAX);
@@ -460,6 +563,7 @@ fn cmd_cont(s: &mut Session, w: &[&str]) {
     show_stop(&mut s.d, &h);
 }
 
+// TRLC-LINKS: REQ-SIM-043
 /// `s`, `n`, `si`, `finish`: step a line, over a call, an instruction, or out.
 fn cmd_step(s: &mut Session, w: &[&str]) {
     let k = match w[0] {
@@ -472,6 +576,7 @@ fn cmd_step(s: &mut Session, w: &[&str]) {
     show_stop(&mut s.d, &h);
 }
 
+// TRLC-LINKS: REQ-SIM-043
 /// `bt`: the call stack.
 fn cmd_bt(s: &mut Session, _w: &[&str]) {
     for (k, f) in s.d.stack().iter().enumerate() {
@@ -485,6 +590,7 @@ fn cmd_bt(s: &mut Session, _w: &[&str]) {
     }
 }
 
+// TRLC-LINKS: REQ-SIM-043
 /// `regs [group]`: the registers (of one group).
 fn cmd_regs(s: &mut Session, w: &[&str]) {
     let groups = s.d.registers();
@@ -499,6 +605,7 @@ fn cmd_regs(s: &mut Session, w: &[&str]) {
     }
 }
 
+// TRLC-LINKS: REQ-SIM-043
 /// `p EXPR`: a register, or a variable's value with its readings.
 fn cmd_print(s: &mut Session, w: &[&str]) {
     let Some(e) = w.get(1) else { return };
@@ -514,6 +621,7 @@ fn cmd_print(s: &mut Session, w: &[&str]) {
     }
 }
 
+// TRLC-LINKS: REQ-SIM-043
 /// `set REG VALUE`.
 fn cmd_set(s: &mut Session, w: &[&str]) {
     if let (Some(r), Some(v)) = (w.get(1), w.get(2).and_then(|s| num(s))) {
@@ -521,11 +629,13 @@ fn cmd_set(s: &mut Session, w: &[&str]) {
     }
 }
 
+// TRLC-LINKS: REQ-SIM-043
 /// An address operand: a number or a symbol.
 fn addr_arg(d: &Debugger, a: Option<&&str>) -> Option<u32> {
     a.and_then(|s| num(s).map(|v| v as u32).or_else(|| d.lookup(s)))
 }
 
+// TRLC-LINKS: REQ-SIM-043
 /// `x ADDR [N] [VIEW]`: examine memory, as the view named or the natural one at ADDR.
 fn cmd_examine(s: &mut Session, w: &[&str]) {
     let Some(a) = addr_arg(&s.d, w.get(1)) else {
@@ -549,6 +659,7 @@ fn cmd_examine(s: &mut Session, w: &[&str]) {
     }
 }
 
+// TRLC-LINKS: REQ-SIM-043
 /// `disas [ADDR] [N]`: disassemble (at PC).
 fn cmd_disas(s: &mut Session, w: &[&str]) {
     let d = &mut s.d;
@@ -560,6 +671,7 @@ fn cmd_disas(s: &mut Session, w: &[&str]) {
     }
 }
 
+// TRLC-LINKS: REQ-SIM-043
 /// `prof`: start profiling, or print the profile since then.
 fn cmd_prof(s: &mut Session, _w: &[&str]) {
     match &s.prof {
