@@ -521,7 +521,10 @@ impl Sharc {
             self.lane_access(&la, regw, bus)?;
         }
         let comp = match acc.mv.reg {
-            MoveReg::Reg(u) => u.complement().map(MoveReg::Reg),
+            MoveReg::Reg(u) => u
+                .complement()
+                .or_else(|| (acc.mv.write && u.is_dag()).then_some(u))
+                .map(MoveReg::Reg),
             imm => Some(imm),
         };
         if let (true, Some(r)) = (acc.pey, comp) {

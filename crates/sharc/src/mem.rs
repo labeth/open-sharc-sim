@@ -310,6 +310,18 @@ impl InternalMem {
         self.code[p / 64] >> (p % 64) & 1 != 0
     }
     // TRLC-LINKS: REQ-SIM-002
+    /// Whether normal-word address `addr` lies on a tracked code page in internal memory.
+    #[inline]
+    pub fn nw32_is_code(&self, addr: u32) -> bool {
+        let o = addr.wrapping_sub(0x8_0000);
+        if o >= 0x8_0000 {
+            return false;
+        }
+        let b = (o >> 17) as usize;
+        let s = 2 * (o & 0x1_FFFF) as usize;
+        self.is_code(b, s)
+    }
+    // TRLC-LINKS: REQ-SIM-002
     /// Note a write of `n` shorts at (b, s): a new generation if it hits a code page.
     #[inline]
     fn touch(&mut self, b: usize, s: usize, n: usize) {

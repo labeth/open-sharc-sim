@@ -2660,7 +2660,7 @@ impl Sharc {
             return;
         };
         let second = if a.pm.mv.write {
-            (a.implicit_ok && a.pm.ey).then(|| a.addr.wrapping_add(a.k))
+            a.second_store().map(|_| a.addr.wrapping_add(a.k))
         } else {
             a.second_load()
         };
@@ -3134,9 +3134,11 @@ impl Sharc {
     /// next one in sequence.
     fn next_pc(&mut self, e: &Ex, flow: Flow, was_slot: bool) -> u32 {
         if let Flow::Jump(t) = flow {
-            // a non-delayed branch, return or RTI loses three cycles: the effect latency of
-            // every write so far (one cycle, PGR A-31 tables A-10/A-11) has passed at the target
+            // a non-delayed branch, return or RTI loses three cycles: the pipeline is
+            // flushed and the effect latency of every write so far (one cycle, PGR A-31
+            // tables A-10/A-11) has passed at the target
             self.core.latent.clear();
+            self.core.prefetch.clear();
             return t;
         }
         if was_slot {
@@ -3280,8 +3282,9 @@ impl Sharc {
             curlcntr: h.curlcntr,
             mode1: m1,
         };
-        let tx = cond_on(term, st(h.astat[0]));
-        let ty = cond_on(term, st(h.astat[1]));
+        let c14 = self.core.spec().isa.cond14;
+        let tx = cond_on_chip(term, st(h.astat[0]), c14);
+        let ty = cond_on_chip(term, st(h.astat[1]), c14);
         tx && (!simd || ty)
     }
 
@@ -3896,16 +3899,7 @@ impl Sharc {
             MoveReg::Reg(u) => Some(u),
             MoveReg::Imm(_) => None,
         };
-        // A repeated in-flight self-store retains its original instruction
-        // width even when a parallel transfer restored SYSCTL.IMDW.
-        let w = if mv.write
-            && addr == self.core.pc
-            && matches!(self.core.prefetch.first(), Some(Prefetch::LoopStore { end, .. }) if *end == addr)
-        {
-            Width::W48
-        } else {
-            self.core.width_for(reg, addr, mv.lw)
-        };
+        let w = self.core.width_for(reg, addr, mv.lw);
         let sp = mem::space(addr);
         self.check_unaligned_lw(mv, addr, sp);
         let implicit_ok = pm.simd && implicit_access(w, sp) && !self.plus_explicit_only(addr);
@@ -3934,63 +3928,61 @@ impl Sharc {
     }
 
     // TRLC-LINKS: REQ-SIM-002
-    /// An explicit store in PEx, and the implicit one of the complement (or the immediate) in
-    /// PEy.
+    /// An explicit store in PEx, and the implicit one of the complement (or shared DAG /
+    /// immediate) in PEy. Classic 5-stage self-rewriting loop ends preserve the already-fetched
+    /// word for the three instructions in flight (PGR 4-58, EE-345 listing 7).
     fn move_store(&mut self, a: &MoveAccess, bus: &mut dyn SharcBus) -> Result<(), MemErr> {
         let mv = a.pm.mv;
+        let pc = self.core.pc;
+        let track = self.plus.is_none()
+            && self.core.prefetch.is_empty()
+            && self.core.loop_top().is_some_and(|l| l.end() == pc);
+        let before = track.then(|| self.side.mem.read48(pc).ok()).flatten();
         if a.pm.ex {
             let v = self.store_value(mv.reg, a.w);
-            // Classic five-stage pipeline (PGR 4-58, EE-345 listing 7).
-            // A loop-end instruction rewriting itself cannot replace the three
-            // instructions already in flight. A two-word loop sees the new
-            // end on its second trip back; a one-word loop needs four trips.
-            if self.plus.is_none()
-                && a.w == Width::W48
-                && a.addr == self.core.pc
-                && self.core.prefetch.is_empty()
-                && self.core.loop_top().is_some_and(|l| l.end() == a.addr)
-            {
-                if let Ok(word) = self.side.mem.read48(a.addr) {
-                    if word != v {
-                        self.core.prefetch.push(Prefetch::LoopStore {
-                            end: a.addr,
-                            word,
-                            last: self.core.insns + 3,
-                        });
-                    }
-                }
+            self.write_move_slot(a.addr, a.w, v, bus)?;
+        }
+        if let Some(src) = a.second_store() {
+            let v = self.store_value(src, a.w);
+            self.write_move_slot(a.addr.wrapping_add(a.k), a.w, v, bus)?;
+        }
+        if let Some(word) = before {
+            if self.side.mem.read48(pc).ok() != Some(word) {
+                self.core.prefetch.push(Prefetch::LoopStore {
+                    end: pc,
+                    word,
+                    last: self.core.insns + 3,
+                });
             }
-            self.core.mem_write(
-                MemWrite {
-                    addr: a.addr,
-                    w: a.w,
-                    v,
-                },
-                &mut self.side,
-                bus,
-            )?;
         }
-        if !(a.implicit_ok && a.pm.ey) {
-            return Ok(());
+        Ok(())
+    }
+
+    // TRLC-LINKS: REQ-SIM-002
+    /// Write one move slot. During an in-flight `Prefetch::LoopStore` self-store whose block
+    /// has switched back to 32-bit mode (e.g. `FINAL_INIT` clearing `SYSCTL.IMDW0`), a write
+    /// that now lands in internal ROM or reserved space is ignored as on silicon instead of
+    /// halting.
+    fn write_move_slot(
+        &mut self,
+        addr: u32,
+        w: Width,
+        v: u64,
+        bus: &mut dyn SharcBus,
+    ) -> Result<(), MemErr> {
+        let r = self
+            .core
+            .mem_write(MemWrite { addr, w, v }, &mut self.side, bus);
+        if let Err(MemErr::Fault(f)) = r {
+            let in_loop_store = matches!(
+                self.core.prefetch.first(),
+                Some(Prefetch::LoopStore { end, .. }) if *end == self.core.pc && addr == *end
+            );
+            if in_loop_store && matches!(f.region, mem::Region::Rom | mem::Region::Reserved) {
+                return Ok(());
+            }
         }
-        let src = match (a.comp, mv.reg) {
-            (Some(cu), _) => MoveReg::Reg(cu),
-            // A DAG source is shared by the two PEs (PGR 2-13, 6-4).
-            // In SIMD the second store uses the same pre-modify value.
-            (None, MoveReg::Reg(u)) if u.is_dag() && self.plus.is_none() => mv.reg,
-            (None, MoveReg::Imm(_)) => mv.reg,
-            _ => return Ok(()),
-        };
-        let v = self.store_value(src, a.w);
-        self.core.mem_write(
-            MemWrite {
-                addr: a.addr.wrapping_add(a.k),
-                w: a.w,
-                v,
-            },
-            &mut self.side,
-            bus,
-        )
+        r
     }
 
     // TRLC-LINKS: REQ-SIM-002
@@ -4754,6 +4746,22 @@ struct MoveAccess<'a> {
 }
 
 impl MoveAccess<'_> {
+    // TRLC-LINKS: REQ-SIM-002
+    /// The source of the implicit PEy store in SIMD mode (PGR 2-13, 6-4, 6-26; PRM 7-4):
+    /// the complement register when one exists, the same DAG register (shared by both PEs,
+    /// using its pre-modify value), or the same immediate.
+    fn second_store(&self) -> Option<MoveReg> {
+        if !(self.implicit_ok && self.pm.ey) {
+            return None;
+        }
+        match (self.comp, self.pm.mv.reg) {
+            (Some(cu), _) => Some(MoveReg::Reg(cu)),
+            (None, MoveReg::Reg(u)) if u.is_dag() => Some(self.pm.mv.reg),
+            (None, MoveReg::Imm(_)) => Some(self.pm.mv.reg),
+            _ => None,
+        }
+    }
+
     // TRLC-LINKS: REQ-SIM-002
     /// The address of the second load of a move into a data register: a broadcast reads the
     /// same address (in PEy in SIMD, else PEx), an implicit SIMD load the next one.

@@ -762,12 +762,12 @@ impl BlockRun {
 
     // TRLC-LINKS: REQ-SIM-002
     /// An `XMove` access of `reg` at `a` the block tier serves.
-    fn xmove_ok(&self, a: u32, reg: Ureg) -> bool {
+    fn xmove_ok(&self, a: u32, reg: Ureg, write: bool) -> bool {
         if self.ext_ok(a) {
             return true;
         }
-        let y_bad = self.simd && reg.is_dreg() && !self.nw_ok(a.wrapping_add(1));
-        self.nw_ok(a) && !y_bad
+        let has_y = self.simd && (reg.is_dreg() || (write && reg.is_dag()));
+        self.nw_ok(a) && (!has_y || self.nw_ok(a.wrapping_add(1)))
     }
 
     // TRLC-LINKS: REQ-SIM-002
@@ -1585,9 +1585,9 @@ impl Sharc {
     }
 
     // TRLC-LINKS: REQ-SIM-002
-    /// The run-time preconditions of `u`: its data accesses are RAM normal-word or (SISD)
-    /// external 32-bit accesses, and a jump does not leave the loop body (the general path
-    /// checks it against the PGR).
+    /// The run-time preconditions of `u`: its data accesses are RAM normal-word (not writing
+    /// a tracked code page, which falls back to the general path for self-modifying code) or
+    /// (SISD) external 32-bit accesses, and a jump does not leave the loop body.
     fn uop_ready(&self, r: &BlockRun, u: &Uop) -> bool {
         match u.shape {
             Shape::Moves(mv) => mv.iter().flatten().all(|m| {
@@ -1597,17 +1597,26 @@ impl Sharc {
                 } else {
                     i.wrapping_add(self.md(m))
                 };
-                r.data_ok(a)
+                r.data_ok(a) && (!m.write || !self.write_hits_code(a, r.simd))
             }),
             Shape::Jump(t) | Shape::JumpDb { t, cj: false } => {
                 r.lend == u32::MAX || !self.leaves_loop(u.pc, self.target(u.pc, t))
             }
             Shape::XMove { addr, reg, write } => {
-                !(write && r.simd && !r.chip.is_plus() && reg.is_dag())
-                    && r.xmove_ok(self.xaddr(addr).0, reg)
+                let a = self.xaddr(addr).0;
+                let has_y = r.simd && (reg.is_dreg() || (write && reg.is_dag()));
+                r.xmove_ok(a, reg, write) && (!write || !self.write_hits_code(a, has_y))
             }
             _ => true,
         }
+    }
+
+    // TRLC-LINKS: REQ-SIM-002
+    /// Whether an internal RAM normal-word store at `a` (and `a + 1` when `has_y`) hits a
+    /// tracked code page.
+    #[inline]
+    fn write_hits_code(&self, a: u32, has_y: bool) -> bool {
+        self.side.mem.nw32_is_code(a) || (has_y && self.side.mem.nw32_is_code(a.wrapping_add(1)))
     }
 
     // TRLC-LINKS: REQ-SIM-002
@@ -2070,11 +2079,12 @@ impl Sharc {
     }
 
     // TRLC-LINKS: REQ-SIM-002
-    /// The internal access of an `XMove` (with PEy's at the next word for a data register in
-    /// SIMD); the values loaded.
+    /// The internal access of an `XMove` (with PEy's at the next word for a data register or
+    /// DAG store in SIMD); the values loaded.
     fn xmove_int(&mut self, x: &UopRun, xm: XMoveAt) -> Option<(u32, Option<u32>)> {
         let (b, s) = self.side.mem.nw32_ram(xm.a).expect("checked");
-        let y = (x.simd && xm.reg.is_dreg()).then(|| {
+        let has_y = x.simd && (xm.reg.is_dreg() || (xm.write && xm.reg.is_dag()));
+        let y = has_y.then(|| {
             self.side
                 .mem
                 .nw32_ram(xm.a.wrapping_add(1))
@@ -2087,8 +2097,13 @@ impl Sharc {
         let v = self.core.ureg_read(xm.reg, &self.side, x.u.pc).to_w32();
         self.store_nw32((b, s), v);
         if let Some(by) = y {
-            let r = self.core.pe[1].r[xm.reg.index() as usize];
-            self.store_nw32(by, crate::core::Uv::D40(r).to_w32());
+            let vy = if xm.reg.is_dreg() {
+                let r = self.core.pe[1].r[xm.reg.index() as usize];
+                crate::core::Uv::D40(r).to_w32()
+            } else {
+                v
+            };
+            self.store_nw32(by, vy);
         }
         None
     }
