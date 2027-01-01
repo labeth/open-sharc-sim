@@ -2241,6 +2241,7 @@ impl Sharc {
             }
             None => {
                 r.lend = self.core.loop_top().map_or(u32::MAX, |l| l.end());
+                r.lcode = self.loop_code();
                 false
             }
         };

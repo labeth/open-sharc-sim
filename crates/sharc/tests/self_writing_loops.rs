@@ -74,10 +74,12 @@ fn load_imm(seed: &mut u64) -> u64 {
     li(Ureg::r(5), 1 << below(seed, 8))
 }
 
-/// Two nested loops of random length over stores, register loads, additions and instructions only
-/// the general path runs; each store rewrites a random even-numbered register load of the body.
+/// Two nested loops of random length, the inner one over the whole body or its first part, of
+/// stores, register loads, additions and instructions only the general path runs; each store rewrites a random even-numbered register load of the body.
 fn program(place: Place, seed: &mut u64) -> Vec<u64> {
     let (len, inner) = (4 + 2 * below(seed, 4), 1 + below(seed, 9));
+    // two and more instructions, or all
+    let inner_len = [len, 2 + below(seed, len - 2)][below(seed, 2) as usize];
     let first = place.base() + 6;
     let mut p = vec![
         li(Ureg::r(0), 0x100),
@@ -87,7 +89,7 @@ fn program(place: Place, seed: &mut u64) -> Vec<u64> {
         do_lce(6, i32::try_from(len + 1).unwrap()),
         do_lce(
             u16::try_from(inner).unwrap(),
-            i32::try_from(len).unwrap() - 1,
+            i32::try_from(inner_len).unwrap() - 1,
         ),
     ];
     for k in 0..len {

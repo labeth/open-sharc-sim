@@ -273,9 +273,10 @@ pub(crate) const fn shorts(w: Width) -> usize {
 /// external memory.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CodeSpan {
-    block: usize,
-    first: usize,
-    end: usize,
+    /// Block and unit of the first instruction, and after the last one (jumps may lead from one
+    /// block to another in between).
+    first: (usize, usize),
+    end: (usize, usize),
 }
 
 impl CodeSpan {
@@ -289,7 +290,8 @@ impl CodeSpan {
             return locate_for(addr, w, chip);
         }
         let k = shorts(w);
-        Some((Self::EXTERNAL, k * addr as usize, k))
+        let first = addr.wrapping_mul(k as u32) as usize;
+        Some((Self::EXTERNAL, first, k))
     }
 
     // TRLC-LINKS: REQ-SIM-002
@@ -299,9 +301,8 @@ impl CodeSpan {
         let (block, first, _) = Self::units(range.0, w, chip)?;
         let last = Self::units(range.1, w, chip)?;
         Some(CodeSpan {
-            block,
-            first,
-            end: last.1 + 3,
+            first: (block, first),
+            end: (last.0, last.1 + 3),
         })
     }
 
@@ -310,7 +311,7 @@ impl CodeSpan {
     /// most four units after it.
     pub(crate) fn reached(&self, addr: u32, w: Width, chip: Chip) -> bool {
         Self::units(addr, w, chip)
-            .is_some_and(|(b, s, n)| b == self.block && s + n + 4 > self.first && s < self.end)
+            .is_some_and(|(b, s, n)| (b, s + n + 4) > self.first && (b, s) < self.end)
     }
 }
 

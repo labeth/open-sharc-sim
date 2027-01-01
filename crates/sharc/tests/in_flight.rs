@@ -169,6 +169,42 @@ fn a_store_that_changes_an_instructions_size_leaves_the_fetched_ones() {
 }
 
 // TRLC-LINKS: REQ-SIM-002
+/// A loop that jumps from one memory block to the next: stores to its code are noticed in both.
+#[test]
+fn a_loop_over_two_memory_blocks_runs_what_it_fetched() {
+    let add = |r| comp(alu(AluOp::Add, [r, r, 8]));
+    let low = |w: u64| u32::try_from(w & 0xFFFF_FFFF).unwrap();
+    let first = [
+        li(Ureg::r(8), 1),
+        li(Ureg::r(0), low(add(6))),
+        li(Ureg::r(1), low(add(4))),
+        do_lce(2, 0xE_0004 - 0xC_00FF),
+        abs_move(DM_WRITE, Ureg::r(0), 0xC_0183), // the low word of 0xC_0102
+        nop(),
+        add(7),
+        jump(T, JUMP, 0xE_0000),
+    ];
+    let second = [
+        abs_move(DM_WRITE, Ureg::r(1), 0xE_0003), // the low word of 0xE_0002
+        nop(),
+        add(5),
+        nop(),
+        nop(),
+        idle(),
+    ];
+    for (slow, jit) in TIERS {
+        let mut s = machine(&[]);
+        s.load_pm48(0xC_00FC, &first).unwrap();
+        s.load_pm48(0xE_0000, &second).unwrap();
+        s.core.pc = 0xC_00FC;
+        (s.slow_only, s.jit) = (slow, jit);
+        let stop = s.run(&mut NullBus, 200, None);
+        let got = [7, 6, 5, 4].map(|r| fx(&s, r));
+        assert_eq!((stop.reason, got), (Stop::Idle, [1; 4]), "{slow} {jit}");
+    }
+}
+
+// TRLC-LINKS: REQ-SIM-002
 /// IDLE keeps the next three words in the order of their addresses, and the one a store in the
 /// loop has rewritten since as it was fetched.
 #[test]
