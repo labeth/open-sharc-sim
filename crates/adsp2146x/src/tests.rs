@@ -16,8 +16,12 @@ pub(crate) struct T {
 impl T {
     // TRLC-LINKS: REQ-SIM-008
     pub fn new(cfg: Config) -> T {
+        Self::for_chip(crate::Chip::Adsp21469, cfg)
+    }
+    // TRLC-LINKS: REQ-SIM-008
+    pub fn for_chip(chip: crate::Chip, cfg: Config) -> T {
         let mut t = T {
-            p: Adsp2146x::new(cfg),
+            p: Adsp2146x::for_chip(chip, cfg),
             c: MockCore::new(),
         };
         t.p.reset(ResetKind::PowerOn, &mut t.c);

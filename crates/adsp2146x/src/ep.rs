@@ -37,10 +37,7 @@ const DLL0STAT0: u16 = 15;
 const DLL1STAT0: u16 = 16;
 const DLL0CTL1: u16 = 17;
 const DLL1CTL1: u16 = 18;
-const SDCTL: u16 = 19;
-const SDRRC: u16 = 20;
-const SDSTAT: u16 = 21;
-const NGLOB: usize = 22;
+const NGLOB: usize = 19;
 // per DMA channel (unit = channel)
 const DMAC: u16 = 32;
 const EIEP: u16 = 33;
@@ -387,31 +384,20 @@ fn ep_block_mode(dm: u32) -> EpMode {
 impl Adsp2146x {
     // TRLC-LINKS: REQ-SIM-008
     pub(crate) fn ep_init(&mut self) {
+        let ext = self.spec().ext_mem;
+        let has_ddr2 = matches!(ext.kind, sharc_chip::ExtMemKind::Ddr2);
         let mut g = [0usize; NGLOB];
-        for (id, addr, name, rst, mut wm, fl) in EP_GLOBAL {
-            if (self.is_2137x() || self.is_21489) && id >= DDR2CTL0 {
+        for (id, addr, name, rst, mut wm, mut fl) in EP_GLOBAL {
+            if !has_ddr2 && id >= DDR2CTL0 {
                 continue;
             }
-            if self.is_2137x() && (AMICTL0..=AMICTL0 + 3).contains(&id) {
-                wm |= 6; // BW16 and BW32 are valid on the 21371 (HWR A-22).
+            if (AMICTL0..=AMICTL0 + 3).contains(&id) {
+                wm |= ext.ami_width_mask;
             }
-            // HWR 24-4: a running reset must not disconnect the retained SDRAM banks.
-            let fl = if self.is_21489 && id == EPCTL {
-                fl | KEEP_RUN
-            } else {
-                fl
-            };
+            if ext.keep_epctl_on_run_reset && id == EPCTL {
+                fl |= KEEP_RUN;
+            }
             g[id as usize] = self.r.add((addr, name), (rst, wm, 0, fl), (Blk::Ep, id, 0));
-        }
-        if self.is_2137x() {
-            // HWR register listing A-188; no DDR2/DLL register aliases.
-            for (id, addr, name, wm, fl) in [
-                (SDCTL, 0x1800, "SDCTL", 0xFFFF_FFFF, KEEP_RUN),
-                (SDRRC, 0x1802, "SDRRC", 0x001F_0FFF, KEEP_RUN),
-                (SDSTAT, 0x1803, "SDSTAT", 0, KEEP_RUN | RO),
-            ] {
-                g[id as usize] = self.r.add((addr, name), (0, wm, 0, fl), (Blk::Ep, id, 0));
-            }
         }
         self.ep.reg = g;
         for c in 0..2u32 {
@@ -485,29 +471,21 @@ impl Adsp2146x {
     }
 
     // TRLC-LINKS: REQ-SIM-008
-    /// The memory type and bank of an external address, per EPCTL.BxSD.
+    /// The memory type and bank of an external address, per EPCTL.BxSD and [`sharc_chip::ExtMemSpec`].
     pub fn ext_bank(&self, addr: u32) -> Option<ExtBank> {
         let b = bank_of(addr)?;
-        if self.is_2137x() {
-            // 21371 DS external windows end at xxFFFFFF, not xxFFFFFF+0x3000000.
-            if addr & 0x03FF_FFFF > 0x00FF_FFFF {
-                return None;
-            }
-            return Some(if self.eg(EPCTL) >> b & 1 != 0 {
-                ExtBank::Sdram(b)
-            } else {
-                ExtBank::Ami(b)
-            });
+        let ext = self.spec().ext_mem;
+        if addr & 0x03FF_FFFF >= ext.bank_window {
+            return None;
         }
-        Some(if self.eg(EPCTL) >> b & 1 != 0 {
-            if self.is_21489 {
-                ExtBank::Sdram(b)
-            } else {
-                ExtBank::Ddr2(b)
-            }
-        } else {
-            ExtBank::Ami(b)
-        })
+        if self.eg(EPCTL) >> b & 1 == 0 {
+            return Some(ExtBank::Ami(b));
+        }
+        match ext.kind {
+            sharc_chip::ExtMemKind::Ddr2 => Some(ExtBank::Ddr2(b)),
+            sharc_chip::ExtMemKind::Sdram(_) => Some(ExtBank::Sdram(b)),
+            sharc_chip::ExtMemKind::Dmc3 => None,
+        }
     }
 
     // TRLC-LINKS: REQ-SIM-008
@@ -526,7 +504,7 @@ impl Adsp2146x {
     // TRLC-LINKS: REQ-SIM-008
     /// DDR2 controller ready for accesses (power-up sequence done, interface enabled).
     pub fn ddr2_ready(&self) -> bool {
-        if self.is_2137x() || self.is_21489 {
+        if !matches!(self.spec().ext_mem.kind, sharc_chip::ExtMemKind::Ddr2) {
             return false;
         }
         let st = self.eg(DDR2STAT0);
@@ -543,31 +521,11 @@ impl Adsp2146x {
             self.unimpl("external memory access with PMCTL1.EPOFF set (no external port clock)");
             return false;
         }
-        if self.is_2137x()
-            && matches!(self.ext_bank(addr), Some(ExtBank::Ami(2..=3)))
-            && link.sysctl() & (1 << 20) == 0
-        {
+        let bank = self.ext_bank(addr);
+        if self.msen_blocks(bank, link.sysctl()) {
             return false;
         }
-        match self.ext_bank(addr) {
-            Some(ExtBank::Sdram(b)) if self.is_2137x() => {
-                // MSEN multiplexes MS2/MS3 only; MS0/MS1 are dedicated pins (A-5).
-                if b >= 2 && link.sysctl() & (1 << 20) == 0 {
-                    return false;
-                }
-                if self.eg(SDCTL) & (1 << 2) != 0 {
-                    return false;
-                }
-                if self.eg(SDSTAT) & (1 << 2) != 0 {
-                    // Functional initialization at the triggering access. SDRAM command
-                    // and refresh timing is not yet cycle accurate; never run DDR2 training.
-                    self.eg_set(SDSTAT, 1 << 3);
-                    self.unimpl("SDRAM initialization completes at first access; command/refresh timing is not modelled");
-                }
-                let st = self.eg(SDSTAT);
-                self.eg_set(SDSTAT, st & !(1 << 1)); // access exits self-refresh
-                st & (1 << 3) != 0
-            }
+        match bank {
             None => {
                 self.unimpl(format!(
                     "external {rw} at {addr:#010x}: outside the external banks (DS tables 4, 6)"
@@ -576,17 +534,29 @@ impl Adsp2146x {
             }
             Some(ExtBank::Ddr2(b)) => self.ddr2_access_ok(addr, b, rw),
             Some(ExtBank::Sdram(_)) => self.sdram_access(),
-            Some(ExtBank::Ami(b)) => {
-                if !self.ami_config(b).enabled {
-                    // void access without bank select (HWR A-28)
-                    self.unimpl(format!(
-                        "AMI bank {b} {rw} at {addr:#010x} with AMIEN = 0: void access"
-                    ));
-                    return false;
-                }
-                true
-            }
+            Some(ExtBank::Ami(b)) => self.ami_access_ok(addr, b, rw),
         }
+    }
+
+    // TRLC-LINKS: REQ-SIM-008
+    /// On parts where `SYSCTL.MSEN` (bit 20) multiplexes MS2/MS3, block banks 2 and 3 while clear.
+    fn msen_blocks(&self, bank: Option<ExtBank>, sysctl: u32) -> bool {
+        if !self.spec().ext_mem.msen_gates_ms23 || sysctl & (1 << 20) != 0 {
+            return false;
+        }
+        matches!(bank, Some(ExtBank::Ami(2..=3) | ExtBank::Sdram(2..=3)))
+    }
+
+    // TRLC-LINKS: REQ-SIM-008
+    fn ami_access_ok(&mut self, addr: u32, b: u8, rw: &str) -> bool {
+        if !self.ami_config(b).enabled {
+            // void access without bank select (HWR A-28)
+            self.unimpl(format!(
+                "AMI bank {b} {rw} at {addr:#010x} with AMIEN = 0: void access"
+            ));
+            return false;
+        }
+        true
     }
 
     // TRLC-LINKS: REQ-SIM-008
@@ -1126,18 +1096,13 @@ impl Adsp2146x {
     /// Time of one 32-bit word to/from an address.
     pub(crate) fn ext_word_ps(&self, ext: u32) -> Ps {
         match self.ext_bank(ext) {
-            Some(ExtBank::Sdram(_)) if self.is_2137x() => {
-                // Functional, conservative nonsequential read estimate, not DDR2 geometry.
-                let ctl = self.eg(SDCTL);
-                let n = (ctl & 3) + ((ctl >> 24) & 7) + 2;
-                u64::from(n) * sim_core::PS_PER_S / self.ep_clk_hz().max(1)
-            }
             Some(ExtBank::Sdram(_)) => self.sdram_word_ps(),
             Some(ExtBank::Ami(b)) => {
                 let cfg = self.ami_config(b);
-                let hc = (self.eg(AMICTL0 + b as u16) >> 11) & 7;
-                let bw = if self.is_2137x() {
-                    (self.eg(AMICTL0 + b as u16) >> 1) & 3
+                let ctl = self.eg(AMICTL0 + b as u16);
+                let hc = (ctl >> 11) & 7;
+                let bw = if self.spec().ext_mem.ami_width_mask != 0 {
+                    (ctl >> 1) & 3
                 } else {
                     0
                 };
@@ -1215,7 +1180,10 @@ impl Adsp2146x {
         let ch = self.ep.dma[c].ch;
         let tran = self.ep.dma[c].tran;
         let (from, to) = if tran { (ia, ea) } else { (ea, ia) };
-        if ea >= 0x20_0000 && !self.ext_access(ea, tran, link) && self.is_2137x() {
+        if ea >= 0x20_0000
+            && !self.ext_access(ea, tran, link)
+            && self.spec().ext_mem.abort_dma_on_disabled_ext
+        {
             return;
         }
         let v = link.dma_read(from, DmaWidth::W32).unwrap_or_else(|| {
@@ -1346,23 +1314,6 @@ impl Adsp2146x {
         let id = self.r.regs[i].id;
         let c = self.r.regs[i].unit as usize;
         match id {
-            SDCTL if self.is_2137x() => {
-                // SDPSS/SDSRF and forced commands are write-only (A-27..28).
-                self.r.store(i, v & !((3 << 14) | (7 << 20)));
-                if v & (1 << 14) != 0 {
-                    // SDPUA represents the armed/active sequence until the first access.
-                    // Keeping this in the register also preserves it on running reset.
-                    let st = self.eg(SDSTAT);
-                    self.eg_set(SDSTAT, st | (1 << 2));
-                }
-                if v & (1 << 15) != 0 {
-                    let st = self.eg(SDSTAT);
-                    self.eg_set(SDSTAT, st | (1 << 1));
-                }
-                if v & (7 << 20) != 0 {
-                    self.unimpl("SDRAM forced commands: command timing is not modelled");
-                }
-            }
             DDR2CTL0 | DDR2STAT0 | DLL0CTL1 | DLL1CTL1 => self.ddr2_reg_write((i, id), v),
             AMICTL0..=4 => self.amictl_write(i, v),
             DMAC => self.epdma_ctl_write((i, c), v, link),
@@ -1381,11 +1332,14 @@ impl Adsp2146x {
     }
 
     // TRLC-LINKS: REQ-SIM-008
-    /// AMICTLx: FLSH self-clearing; BW is reserved.
+    /// AMICTLx: FLSH self-clearing; BW is reserved when `ami_width_mask == 0`.
     fn amictl_write(&mut self, i: usize, v: u32) {
         self.r.store(i, v & !(1 << 17));
-        if !self.is_2137x() && (v >> 1) & 3 != 0 {
-            self.info("AMICTL.BW set: reserved on ADSP-2146x (8-bit bus only)");
+        if self.spec().ext_mem.ami_width_mask == 0 && (v >> 1) & 3 != 0 {
+            self.info(format!(
+                "AMICTL.BW set: reserved on {} (8-bit bus only)",
+                self.spec().part_name
+            ));
         }
     }
 
@@ -1455,21 +1409,22 @@ impl Adsp2146x {
 mod tests_2137x {
     use super::ExtBank;
     use crate::tests::T;
-    use crate::{Config, ResetKind};
+    use crate::{Chip, Config, ResetKind};
 
+    // TRLC-LINKS: REQ-SIM-008
     #[test]
-    fn x32_sdram_startup_and_ami_width() {
-        let mut t = T::new(Config {
-            ivt_nw: crate::IVT_NW_2137X,
-            boot_cfg: 3,
-            ..Default::default()
-        });
-        assert_eq!(t.rn("SDCTL"), 0);
-        assert_eq!(t.rn("SDRRC"), 0);
-        assert_eq!(t.rn("SDSTAT"), 0);
+    fn sdram_21371_startup_and_ami_width() {
+        let mut t = T::for_chip(
+            Chip::Adsp21371,
+            Config {
+                boot_cfg: 3,
+                ..Default::default()
+            },
+        );
+        assert_eq!((t.rn("SDCTL"), t.rn("SDRRC"), t.rn("SDSTAT")), (0, 0, 0));
         t.wn("SDRRC", 0x307f7);
         assert_eq!(t.rn("SDRRC"), 0x307f7);
-        // Exact X32 geometry: CL3, x16, 9 column/12 row bits, timings 7/3/2/3.
+        // Synthetic x16 SDRAM geometry (2137x HWR A-27): CL3, x16, 9 col / 12 row, timings 7/3/2/3.
         let ctl = 3
             | (1 << 16)
             | (1 << 30)
@@ -1488,6 +1443,7 @@ mod tests_2137x {
         assert!(!t.p.ddr2_ready());
         assert!(t.p.ext_access(0x0400_0000, true, &mut t.c));
         assert_eq!(t.rn("SDSTAT"), 8);
+        assert!(t.p.sdram_ready());
         t.wn("SDCTL", ctl | (1 << 15));
         assert_eq!(t.rn("SDSTAT"), 10);
         assert!(t.p.ext_access(0x0400_0001, false, &mut t.c));
@@ -1496,8 +1452,7 @@ mod tests_2137x {
         assert!(!t.p.ext_access(0x0400_0000, false, &mut t.c));
         t.wn("SDCTL", ctl);
         t.reset(ResetKind::Running);
-        assert_eq!(t.rn("SDCTL"), ctl);
-        assert_eq!(t.rn("SDSTAT"), 8);
+        assert_eq!((t.rn("SDCTL"), t.rn("SDSTAT")), (ctl, 8));
         t.reset(ResetKind::Soft);
         assert_eq!(t.rn("SDSTAT"), 0);
         t.wn("EPCTL", 0xf0);

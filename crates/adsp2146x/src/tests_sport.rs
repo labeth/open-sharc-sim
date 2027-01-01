@@ -673,12 +673,14 @@ fn sport_transmit_buffer_reads_back() {
 
 // TRLC-LINKS: REQ-SIM-008
 fn part_21371() -> T {
-    T::new(crate::Config {
-        ivt_nw: crate::IVT_NW_2137X,
-        clkin_hz: 16_000_000,
-        boot_cfg: 3,
-        ..Default::default()
-    })
+    T::for_chip(
+        crate::Chip::Adsp21371,
+        crate::Config {
+            clkin_hz: 16_000_000,
+            boot_cfg: 3,
+            ..Default::default()
+        },
+    )
 }
 
 // TRLC-LINKS: REQ-SIM-008
@@ -736,7 +738,7 @@ fn sport_21371_dma_signed_modify_wraps_at_19_bits() {
 
 // TRLC-LINKS: REQ-SIM-008
 #[test]
-fn sport_21371_x32_tdm_ping_pong_two_lanes() {
+fn sport_21371_tdm_ping_pong_two_lanes() {
     let mut t = part_21371();
     for a in 0x2478..=0x247B {
         t.wr(a, 0); // DAI buffers are inputs.
@@ -778,8 +780,8 @@ fn sport_21371_x32_tdm_ping_pong_two_lanes() {
         Some(ExtAudioClock::from_rate(ORIGIN, 100_000, 256)),
         &mut t.c,
     );
-    // X32 layout: each block is 16 frames x 8 slots. TCB points to
-    // the last word; the next pointer contains PCI, like full C pointers.
+    // Ping-pong layout: each block is 16 frames x 8 slots. TCB points to
+    // the last word; the next pointer contains PCI.
     for (c, desc, buf) in [('A', 0x98100, 0x99000), ('B', 0x98110, 0x99200)] {
         for block in 0..2 {
             let next = desc + (1 - block) * 4 + 3;
@@ -868,7 +870,7 @@ fn sport_21371_tdm_tx_preserves_last_bit_across_dma_blocks() {
 
 // TRLC-LINKS: REQ-SIM-008
 #[test]
-fn sport_21371_x32_first_frame_irq_through_sru() {
+fn sport_21371_first_frame_irq_through_sru() {
     let mut t = part_21371();
     t.wr(0x2478, 0);
     t.wn("DAI_PIN_PULLUP", 0xdfff0);
@@ -888,7 +890,7 @@ fn sport_21371_x32_first_frame_irq_through_sru() {
         assert_eq!(t.rn("DAI_IRPTL_H"), 1 << 28);
         assert!(!t.c.line[0]);
     }
-    // The first-frame ISR masks future frame syncs (X32 one-shot startup).
+    // Masking future frame syncs yields a one-shot startup interrupt.
     t.wn("DAI_IMASK_FE", 0);
     t.p.set_pin((crate::Port::Dai, 1), true, &mut t.c);
     t.p.set_pin((crate::Port::Dai, 1), false, &mut t.c);
@@ -906,7 +908,7 @@ fn spi_21371_reserved_extensions_and_slave_core_status() {
     t.wn("SPIBAUD", 0xFFFF_FFFF);
     assert_eq!(t.rn("SPIBAUD"), 0xFFFE);
     // SPI mode 3, MSB first, 32-bit, TIMOD=00. Default SRU maps
-    // DPI04 to slave select, matching X32; hold it low for the exchange.
+    // DPI04 to slave select (HWR A-210); hold it low for the exchange.
     t.p.set_pin((crate::Port::Dpi, 4), false, &mut t.c);
     t.wn(
         "SPICTL",
@@ -956,11 +958,14 @@ fn spi_21371_slave_receive_chain_initial_block_and_completion() {
 // TRLC-LINKS: REQ-SIM-015
 #[test]
 fn spi_21371_slave_boot_targets_21371_vector_ram() {
-    let mut t = T::new(crate::Config {
-        ivt_nw: crate::IVT_NW_2137X,
-        boot_cfg: 0,
-        ..Default::default()
-    });
+    let ivt_nw = crate::Chip::Adsp21371.spec().mem.ivt_ram_nw;
+    let mut t = T::for_chip(
+        crate::Chip::Adsp21371,
+        crate::Config {
+            boot_cfg: 0,
+            ..Default::default()
+        },
+    );
     assert_eq!(t.rn("SPICTL"), 0x4D22);
     assert_eq!(t.rn("CSPI"), 0x180);
     t.p.set_pin((crate::Port::Dpi, 4), false, &mut t.c);
@@ -969,7 +974,7 @@ fn spi_21371_slave_boot_targets_21371_vector_ram() {
         t.p.spi_slave_xfer(0, ((0x1234_0000 | i).reverse_bits(), 32), &mut t.c);
     }
     for i in 0..0x180 {
-        assert_eq!(t.c.rd(crate::IVT_NW_2137X + i), 0x1234_0000 | i);
+        assert_eq!(t.c.rd(ivt_nw + i), 0x1234_0000 | i);
     }
     assert_eq!(t.rn("CSPI"), 0);
     assert_eq!(t.c.latched[1], 1);

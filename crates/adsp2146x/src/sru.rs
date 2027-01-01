@@ -863,7 +863,7 @@ impl Adsp2146x {
             }
         }
         let mut reg = vec![0usize; NREG];
-        if self.is_2137x() {
+        if self.spec().periph.has_dai_pin_pullup {
             reg[DAI_PIN_PULLUP as usize] = self.r.add(
                 (0x247d, "DAI_PIN_PULLUP"),
                 (0xfffff, 0xfffff, 0, 0),
@@ -961,7 +961,7 @@ impl Adsp2146x {
             // 2137x HWR appendix A: an external driver overrides the pull-up.
             // Treat an undriven pin with no pull-up as low.
             Port::Dai => self.sru.ext_dai[pin as usize].unwrap_or_else(|| {
-                !self.is_2137x()
+                !self.spec().periph.has_dai_pin_pullup
                     || self.r.v(self.sru.reg[DAI_PIN_PULLUP as usize]) & (1 << (pin - 1)) != 0
             }),
             Port::Dpi => self.sru.ext_dpi[pin as usize],

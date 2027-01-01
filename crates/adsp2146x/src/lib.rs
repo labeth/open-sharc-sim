@@ -68,6 +68,7 @@ pub use idp::PdapPeer;
 pub use irq::{src as irq_src, VEC_P0};
 pub use lp::LinkPeer;
 pub use regs::IOP_SIZE;
+pub use sharc_chip::{Chip, ChipSpec, ExtMemKind};
 pub use sport::{word_at, AudioClockPins, AudioPeer, ExtAudioClock, FrameReq};
 pub use sru::{dest, sig};
 
@@ -157,34 +158,16 @@ pub enum ResetKind {
     Running,
 }
 
-/// Board-level strapping and clock input.
+/// Board-level strapping and clock input (chip identity is passed via [`Chip`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "snapshot", derive(serde::Serialize, serde::Deserialize))]
 pub struct Config {
     /// CLKIN frequency.
     pub clkin_hz: u64,
-    /// CLK_CFG1-0 (DS: 00 = 6:1, 01 = 32:1, 10 = 16:1).
+    /// CLK_CFG1-0 (reset PLL ratio from `ChipSpec::clock.clk_cfg_pllm`).
     pub clk_cfg: u8,
-    /// BOOT_CFG2-0 (DS table 8: 000 SPI slave, 001 SPI master, 010 AMI, 011 no boot,
-    /// 100 link port 0).
+    /// BOOT_CFG2-0 (000 SPI slave, 001 SPI master, 010 AMI, 011 no boot, 100 link port 0).
     pub boot_cfg: u8,
-    /// Normal-word address of the vector table in internal RAM, where the boot DMA puts the
-    /// kernel: [`IVT_NW_2146X`] or [`IVT_NW_2137X`]. Selects the peripheral variant at
-    /// construction; [`Adsp2146x::set_config`] preserves this value.
-    #[cfg_attr(feature = "snapshot", serde(default = "ivt_nw_2146x"))]
-    pub ivt_nw: u32,
-}
-
-/// Start of block 0 of the ADSP-2146x (HWR 24-25), 0x8C000 as an instruction address.
-pub const IVT_NW_2146X: u32 = 0x9_2000;
-/// ADSP-21489 block 0 RAM, identical to the 21469 (DS-2148x rev I table 5).
-pub const IVT_NW_21489: u32 = IVT_NW_2146X;
-/// Start of block 0 of the ADSP-2137x (ADSP-2137x HWR 17-27), 0x90000 as an instruction address.
-pub const IVT_NW_2137X: u32 = 0x9_8000;
-
-#[cfg(feature = "snapshot")]
-fn ivt_nw_2146x() -> u32 {
-    IVT_NW_2146X
 }
 
 impl Default for Config {
@@ -194,7 +177,6 @@ impl Default for Config {
             clkin_hz: 25_000_000,
             clk_cfg: 0,
             boot_cfg: 0,
-            ivt_nw: IVT_NW_2146X,
         }
     }
 }
@@ -295,8 +277,9 @@ pub(crate) enum Ev {
 #[cfg_attr(feature = "snapshot", derive(serde::Serialize, serde::Deserialize))]
 // ENGMODEL-LINKS: IF-ADSP2146X-PERIPH, IF-CPU-PORT
 pub struct Adsp2146x {
-    /// Hardware variant selected at construction, not inferred from the IVT address.
-    is_21489: bool,
+    /// Processor hardware variant fixed at construction.
+    #[cfg_attr(feature = "snapshot", serde(default))]
+    chip: Chip,
     sdram: sdram::SdramState,
     pub(crate) r: regs::RegFile,
     pub(crate) sched: Scheduler<Ev>,
@@ -405,22 +388,18 @@ const BLOCK_WRITES: [(regs::Blk, WriteFn); 19] = [
 
 impl Adsp2146x {
     // TRLC-LINKS: REQ-SIM-008
-    /// Builds the chip; call [`Adsp2146x::reset`] with `ResetKind::PowerOn` before use.
+    /// Builds an ADSP-21469 peripheral set; call [`Adsp2146x::reset`] with `ResetKind::PowerOn`
+    /// before use.
     pub fn new(cfg: Config) -> Self {
-        Self::new_variant(cfg, false)
+        Self::for_chip(Chip::Adsp21469, cfg)
     }
 
-    /// Select the ADSP-21489: SDR SDRAM rather than DDR2, CLK_CFG=00 means 8:1,
-    /// and the boot kernel loads at [`IVT_NW_21489`]. Reset before use as with [`Self::new`].
-    /// Core selection is independent: call `sharc::Sharc::set_cpu(Cpu::Adsp21489)` too.
-    pub fn new_21489(mut cfg: Config) -> Self {
-        cfg.ivt_nw = IVT_NW_21489;
-        Self::new_variant(cfg, true)
-    }
-
-    fn new_variant(cfg: Config, is_21489: bool) -> Self {
+    // TRLC-LINKS: REQ-SIM-008
+    /// Builds the peripheral set for `chip` from its [`ChipSpec`] description.
+    /// Call [`Adsp2146x::reset`] with `ResetKind::PowerOn` before use.
+    pub fn for_chip(chip: Chip, cfg: Config) -> Self {
         let mut p = Adsp2146x {
-            is_21489,
+            chip,
             sdram: Default::default(),
             r: regs::RegFile::new(),
             sched: Scheduler::new(),
@@ -464,15 +443,30 @@ impl Adsp2146x {
     }
 
     // TRLC-LINKS: REQ-SIM-008
+    /// The selected processor variant.
+    #[inline]
+    pub fn chip(&self) -> Chip {
+        self.chip
+    }
+
+    // TRLC-LINKS: REQ-SIM-008
+    /// Static hardware description of the selected processor.
+    #[inline]
+    pub fn spec(&self) -> &'static ChipSpec {
+        self.chip.spec()
+    }
+
+    // TRLC-LINKS: REQ-SIM-008
     fn init_blocks(&mut self) {
         let p = self;
+        let spec = p.spec();
         p.irq_init();
         p.sys_init();
         p.sru_init();
         p.spi_init();
         p.timer_init();
         p.ep_init();
-        if p.is_21489 {
+        if matches!(spec.ext_mem.kind, ExtMemKind::Sdram(_)) {
             p.sdram_init();
         }
         p.mtm_init();
@@ -480,7 +474,7 @@ impl Adsp2146x {
         p.pcg_init();
         p.uart_init();
         p.twi_init();
-        if !p.is_21489 {
+        if spec.periph.has_link_ports {
             p.lp_init();
         }
         p.acc_init();
@@ -493,23 +487,35 @@ impl Adsp2146x {
     }
 
     // TRLC-LINKS: REQ-SIM-008
+    /// Whether appendix B entry `(name, addr)` belongs to a block absent on this chip.
+    fn reg_absent(&self, name: &str, addr: u32) -> Option<&'static str> {
+        let spec = self.spec();
+        let no_ddr2 = !matches!(spec.ext_mem.kind, ExtMemKind::Ddr2);
+        let ddr2_reg = name.starts_with("DDR2")
+            || name.starts_with("DLL")
+            || matches!(name, "BMAX" | "BCOUNT" | "SYSTAT");
+        if no_ddr2 && ddr2_reg {
+            return Some("ADSP-2146x");
+        }
+        if !spec.periph.has_link_ports && (0x4C00..=0x4C3F).contains(&addr) {
+            return Some("ADSP-2146x");
+        }
+        if !spec.clock.has_pmctl1 && name == "PMCTL1" {
+            return Some("ADSP-214xx");
+        }
+        None
+    }
+
+    // TRLC-LINKS: REQ-SIM-008
     /// Every appendix B register no block models becomes a storage stub with its printed
     /// reset value; registers of other variants are remembered for precise reporting.
     fn appb_fill(&mut self) {
         for &(name, addr, rst, other, _undef) in appb::APPB {
-            if self.is_21489
-                && (name.starts_with("DDR2")
-                    || name.starts_with("DLL")
-                    || matches!(name, "BMAX" | "BCOUNT" | "SYSTAT")
-                    || (0x4C00..=0x4C3F).contains(&addr))
-            {
-                self.foreign.insert(addr, (name, "ADSP-2146x"));
+            if self.r.lookup(addr).is_some() {
                 continue;
             }
-            if self.r.lookup(addr).is_some()
-                || (self.is_2137x()
-                    && (name == "PMCTL1" || name.starts_with("DDR2") || name.starts_with("DLL")))
-            {
+            if let Some(owner) = self.reg_absent(name, addr) {
+                self.foreign.insert(addr, (name, owner));
                 continue;
             }
             if !other.is_empty() {
@@ -525,11 +531,7 @@ impl Adsp2146x {
         match self.foreign.get(&addr) {
             Some(&(name, other)) => self.unimpl(format!(
                 "{what} of {name} ({addr:#07x}): {other} register, not present on {}",
-                if self.is_21489 {
-                    "ADSP-21489"
-                } else {
-                    "ADSP-2146x"
-                }
+                self.spec().part_name
             )),
             None => self.unimpl(format!("{what} of unmapped IOP address {addr:#07x}")),
         }
@@ -541,12 +543,8 @@ impl Adsp2146x {
     }
     // TRLC-LINKS: REQ-SIM-008
     /// Change strapping/CLKIN; takes effect at the next power-on reset.
-    /// The vector-table address/device variant is fixed at construction and is not changed.
     pub fn set_config(&mut self, cfg: Config) {
-        self.cfg = Config {
-            ivt_nw: self.cfg.ivt_nw,
-            ..cfg
-        };
+        self.cfg = cfg;
     }
     // TRLC-LINKS: REQ-SIM-015
     pub fn boot_cfg(&self) -> u8 {

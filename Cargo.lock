@@ -7,6 +7,7 @@ name = "adsp2146x"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "sharc-chip",
  "sim-core",
 ]
 

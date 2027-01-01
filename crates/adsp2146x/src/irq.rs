@@ -151,10 +151,10 @@ impl Adsp2146x {
         ((self.ir(PICR0 + (n / 6) as u16) >> (5 * (n % 6))) & 0x1F) as u8
     }
 
-    /// The 21371 has no link ports or accelerator interrupt sources. Codes
-    /// 0x19..0x1e must not acquire the 21469 meanings (2137x HWR table B-2).
+    // TRLC-LINKS: REQ-SIM-008
+    /// Whether PICR source code `s` exists on this chip (`PeriphSpec::picr_sources`).
     fn irq_source_available(&self, s: u8) -> bool {
-        !self.is_2137x() || s <= src::PWM || s == src::SOFT
+        self.spec().periph.has_picr_source(s)
     }
 
     // TRLC-LINKS: REQ-SIM-008
@@ -369,7 +369,7 @@ impl Adsp2146x {
         self.irq.dai_in = 0;
         self.irq.dpi_in = 0;
         // link port boot: P1I is the LP0 interrupt at reset (HWR 24-21)
-        if !self.is_2137x() && !self.is_21489 && self.cfg.boot_cfg == 4 {
+        if self.spec().boot.supports(4) && self.cfg.boot_cfg == 4 {
             let v = (self.ir(PICR0) & !(0x1F << 5)) | ((src::LP0 as u32) << 5);
             self.ir_set(PICR0, v);
         }
@@ -381,19 +381,22 @@ impl Adsp2146x {
 mod tests_2137x {
     use super::*;
     use crate::tests::T;
-    use crate::Config;
+    use crate::{Chip, Config};
 
+    // TRLC-LINKS: REQ-SIM-008
     #[test]
-    fn x32_picr_defaults_ack_and_reroute() {
-        let mut t = T::new(Config {
-            ivt_nw: crate::IVT_NW_2137X,
-            boot_cfg: 3,
-            ..Default::default()
-        });
+    fn picr_21371_defaults_ack_and_reroute() {
+        let mut t = T::for_chip(
+            Chip::Adsp21371,
+            Config {
+                boot_cfg: 3,
+                ..Default::default()
+            },
+        );
         for n in 0..19 {
             assert_eq!(t.p.picr_sel(n), u8::try_from(n).unwrap());
         }
-        // X32 DAI_INT_28 falling edge -> DAIHI -> P0; reading H acknowledges.
+        // DAI_INT_28 falling edge -> DAIHI -> P0; reading H acknowledges (HWR 2-10).
         t.wn("DAI_IRPTL_PRI", 1 << 28);
         t.wn("DAI_IMASK_FE", 1 << 28);
         t.p.dai_irq_event(28, true, &mut t.c);

@@ -266,21 +266,16 @@ impl Adsp2146x {
     /// The registers of SPI (`u` 0) or SPIB (1), in id order.
     fn spi_add_regs(&mut self, u: usize) -> [usize; NREG] {
         let b: u32 = if u == 1 { 0x2800 } else { 0x1000 };
+        let periph = self.spec().periph;
         let mut reg = [0usize; NREG];
         for (k, &(off, rst, wm, fl)) in SPI_REGS.iter().enumerate() {
             // SPIFLG resets differently on SPIB
             let rst = if k == FLG && u == 1 { 0x0F00 } else { rst };
-            let wm = if self.cfg.ivt_nw == crate::IVT_NW_2137X {
-                match k {
-                    // 2137x HWR A-150..153: no AUTOSDS, WTWDEN or
-                    // INTETC (SPIDMAC bit 3 is reserved).
-                    CTL => wm & !(AUTOSDS | WTWDEN),
-                    DMAC => wm & !D_INTETC,
-                    BAUD => 0xFFFE,
-                    _ => wm,
-                }
-            } else {
-                wm
+            let wm = match k {
+                CTL => wm & !periph.spi_ctl_exclude,
+                DMAC => wm & !periph.spi_dmac_exclude,
+                BAUD => periph.spi_baud_mask,
+                _ => wm,
             };
             reg[k] = self.r.add(
                 (b + off, spi_reg_name(k, u)),
@@ -1383,16 +1378,21 @@ impl Adsp2146x {
     /// Boot presets (HWR 24-12..24-16, DS table 8), after every booting reset.
     // TRLC-LINKS: REQ-SIM-015
     pub(crate) fn boot_setup(&mut self, link: &mut dyn CoreLink) {
+        if !self.spec().boot.supports(self.cfg.boot_cfg) {
+            self.info(format!(
+                "BOOT_CFG={} is reserved on {}",
+                self.cfg.boot_cfg,
+                self.spec().part_name
+            ));
+            return;
+        }
         match self.cfg.boot_cfg {
             0 => self.boot_spi_slave(link),
             1 => self.boot_spi_master(link),
             2 => self.boot_ami(link),
-            4 if !self.is_21489 => self.boot_link_port(link),
             3 => return, // no boot: the core starts from internal ROM
-            n => {
-                self.info(format!("BOOT_CFG={n} is reserved (DS table 8)"));
-                return;
-            }
+            4 => self.boot_link_port(link),
+            _ => return,
         }
         link.boot_idle();
     }
@@ -1401,32 +1401,34 @@ impl Adsp2146x {
     // TRLC-LINKS: REQ-SIM-015
     /// SPI slave boot: tables 24-9, 24-10.
     fn boot_spi_slave(&mut self, link: &mut dyn CoreLink) {
+        let ivt_nw = self.spec().mem.ivt_ram_nw;
+        let words = self.spec().boot.kernel_words;
         self.iop_write(0x1000, 0x0000_4D22, link); // SPICTL
-        self.sr_set(0, II, self.cfg.ivt_nw & 0x7FFFF);
+        self.sr_set(0, II, ivt_nw & 0x7FFFF);
         self.sr_set(0, IM, 1);
-        self.sr_set(0, C, 0x180);
+        self.sr_set(0, C, words);
         self.iop_write(0x1084, 0x0000_0007, link); // SPIDMAC: start
         self.info(format!(
-            "boot: SPI slave, DMA of 0x180 words to {:#x} armed",
-            self.cfg.ivt_nw
+            "boot: SPI slave, DMA of {words:#x} words to {ivt_nw:#x} armed"
         ));
     }
 
     // TRLC-LINKS: REQ-SIM-015
     /// SPI master boot: tables 24-6..24-8.
     fn boot_spi_master(&mut self, link: &mut dyn CoreLink) {
+        let ivt_nw = self.spec().mem.ivt_ram_nw;
+        let words = self.spec().boot.kernel_words;
         self.sr_set(0, BAUD, 0x64);
         self.sr_set(0, FLG, 0xFE01);
-        self.sr_set(0, II, self.cfg.ivt_nw & 0x7FFFF);
+        self.sr_set(0, II, ivt_nw & 0x7FFFF);
         self.sr_set(0, IM, 1);
-        self.sr_set(0, C, 0x180);
+        self.sr_set(0, C, words);
         self.iop_write(0x1000, 0x0000_5D06, link); // SPI_FLG0_O selects the device
         match self.boot_spi_header(link) {
             Some(0xA5) => {
                 self.iop_write(0x1084, 0x0000_0007, link);
                 self.info(format!(
-                    "boot: SPI master, header 0xA5 read, DMA of 0x180 words to {:#x} armed",
-                    self.cfg.ivt_nw
+                    "boot: SPI master, header 0xA5 read, DMA of {words:#x} words to {ivt_nw:#x} armed"
                 ));
             }
             Some(v) => self.info(format!(
@@ -1468,12 +1470,14 @@ impl Adsp2146x {
     // TRLC-LINKS: REQ-SIM-015
     /// AMI boot (8-bit, MS1): tables 24-2..24-5.
     fn boot_ami(&mut self, link: &mut dyn CoreLink) {
+        let ivt_nw = self.spec().mem.ivt_ram_nw;
+        let words = self.spec().boot.kernel_words;
         for (name, v) in [
             ("AMICTL1", 0x5C1),
             ("EPCTL", 0xF0),
-            ("IIEP0", self.cfg.ivt_nw),
+            ("IIEP0", ivt_nw),
             ("IMEP0", 1),
-            ("ICEP0", 0x180),
+            ("ICEP0", words),
             ("EIEP0", 0x0400_0000),
             ("EMEP0", 1),
         ] {
@@ -1487,23 +1491,26 @@ impl Adsp2146x {
         let a = self.reg_addr("DMAC0").unwrap();
         self.iop_write(a, 0x0100_0001, link);
         self.info(format!(
-            "boot: AMI 8-bit from bank 1 (0x4000000), EP DMA of 0x180 words to {:#x} armed",
-            self.cfg.ivt_nw
+            "boot: AMI 8-bit from bank 1 (0x4000000), EP DMA of {words:#x} words to {ivt_nw:#x} armed"
         ));
     }
 
     // TRLC-LINKS: REQ-SIM-015
     /// Link port 0 boot: tables 24-11, 24-12; P1I is the LP0 interrupt (HWR 24-21).
     fn boot_link_port(&mut self, link: &mut dyn CoreLink) {
+        let ivt_nw = self.spec().mem.ivt_ram_nw;
+        let words = self.spec().boot.kernel_words;
         for (name, v) in [
-            ("IILB0", 0x92000),
+            ("IILB0", ivt_nw),
             ("IMLB0", 1),
-            ("CLB0", 0x180),
+            ("CLB0", words),
             ("LCTL0", 0x403),
         ] {
             let a = self.reg_addr(name).unwrap();
             self.iop_write(a, v, link);
         }
-        self.info("boot: link port 0, DMA of 0x180 words to 0x92000 armed");
+        self.info(format!(
+            "boot: link port 0, DMA of {words:#x} words to {ivt_nw:#x} armed"
+        ));
     }
 }

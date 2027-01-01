@@ -2,14 +2,19 @@
 //! Synthetic ADSP-21489 boot/controller checks, HWR 4-158, A-33..A-38 and DS table 10.
 use crate::mock::MockCore;
 use crate::tests::T;
-use crate::{Adsp2146x, Config, ExtBank, ResetKind, IVT_NW_21489};
+use crate::{Adsp2146x, Chip, Config, ExtBank, ResetKind};
+
+const IVT_NW_21489: u32 = Chip::Adsp21489.spec().mem.ivt_ram_nw;
 
 fn chip(boot_cfg: u8) -> T {
     let mut t = T {
-        p: Adsp2146x::new_21489(Config {
-            boot_cfg,
-            ..Default::default()
-        }),
+        p: Adsp2146x::for_chip(
+            Chip::Adsp21489,
+            Config {
+                boot_cfg,
+                ..Default::default()
+            },
+        ),
         c: MockCore::new(),
     };
     t.reset(ResetKind::PowerOn);
@@ -27,7 +32,7 @@ fn arm(t: &mut T) {
 fn variant_reset_and_register_ownership() {
     let mut t = chip(3);
     assert_eq!(t.p.cclk_hz(), 200_000_000);
-    assert_eq!(t.p.config().ivt_nw, IVT_NW_21489);
+    assert_eq!(t.p.spec().mem.ivt_ram_nw, IVT_NW_21489);
     assert_eq!(t.rd(0x1800), 0x0102_000A);
     assert_eq!(t.rd(0x1802), 0x3081A);
     assert_eq!(t.rd(0x1803), 8);
