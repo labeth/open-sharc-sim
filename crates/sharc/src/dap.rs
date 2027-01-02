@@ -39,6 +39,7 @@ pub trait DapTarget {
 
 /// One core with its own bus.
 // TRLC-LINKS: REQ-SIM-040
+#[derive(Debug)]
 pub struct Standalone<B: SharcBus> {
     pub dbg: Debugger,
     pub bus: B,
@@ -143,6 +144,7 @@ fn parse_addr(s: &str) -> Option<u32> {
 }
 
 /// DAP session state.
+#[derive(Debug)]
 pub struct DapServer<W: Write> {
     out: W,
     seq: i64,

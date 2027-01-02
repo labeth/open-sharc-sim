@@ -570,13 +570,13 @@ struct JitKey {
 
 impl JitKey {
     // TRLC-LINKS: REQ-SIM-002
-    /// Compiled code `c` serves this entry: same body, end, SIMD, memory layout, stalls and
-    /// saturation and rounding mode, and no register guarded that is not guarded now.
+    /// Compiled code `c` serves this entry: same body, loop kind, end, SIMD, memory layout,
+    /// stalls and saturation and rounding mode, and no register guarded that is not guarded now.
     fn fits(&self, c: &crate::jit::Compiled) -> bool {
         let s = &self.spec;
         let same = (c.n, c.end, c.simd, c.chip, c.tag) == (self.n, s.end, s.simd, s.chip, self.tag);
         let mode = c.mode.alusat == s.mode.alusat && c.mode.rnd == s.mode.rnd;
-        same && mode && c.guards & !s.guards == 0
+        same && c.lce == s.lce && mode && c.guards & !s.guards == 0
     }
 }
 
@@ -642,6 +642,8 @@ struct GuardScan {
     bad: u16,
     written: u16,
     step: [u64; 16],
+    /// MODIFY of the register itself: circular when L != 0, whatever CBUFEN says
+    modified: u16,
 }
 
 impl GuardScan {
@@ -678,6 +680,7 @@ impl GuardScan {
             self.bad |= 1 << id;
         } else {
             self.step[is as usize] += (md as i32).unsigned_abs() as u64;
+            self.modified |= 1 << is;
         }
     }
 }
@@ -928,8 +931,7 @@ impl Sharc {
         let gen = self.side.mem.gen();
         let b = self.blocks[k].as_ref().filter(|b| b.pc == pc)?;
         // the external memory is asked for its generation only for its own code
-        let ext_gen = || self.side.ext.as_ref().and_then(|e| e.code_gen());
-        let xgen = b.xgen.and_then(|_| ext_gen());
+        let xgen = b.xgen.and_then(|_| self.ext_code_gen());
         let current = if b.xgen.is_some() {
             b.xgen == xgen
         } else {
@@ -1040,11 +1042,7 @@ impl Sharc {
         Block {
             pc,
             gen: self.side.mem.gen(),
-            xgen: if ext {
-                self.side.ext.as_ref().and_then(|e| e.code_gen())
-            } else {
-                None
-            },
+            xgen: if ext { self.ext_code_gen() } else { None },
             ops: bs.ops,
             jit: None,
             hits: 0,
@@ -1529,6 +1527,9 @@ impl Sharc {
         let l = self.core.dag.l[ru];
         let range = if l != 0 && req.cbuf {
             self.circular_range(req)
+        } else if l != 0 && req.scan.modified >> req.r & 1 != 0 {
+            // linear accesses, but MODIFY wraps
+            None
         } else {
             linear_range(req, self.core.dag.i[ru])
         };
@@ -1610,7 +1611,12 @@ impl Sharc {
             chip: self.side.mem.chip,
             irptl0: self.core.irptl,
             lirptl0: self.core.lirptl,
-            gen0: blk.gen,
+            // an external block does not depend on the internal memory's code
+            gen0: if blk.xgen.is_some() {
+                self.side.mem.gen()
+            } else {
+                blk.gen
+            },
             xgen0: blk.xgen,
             lcode: self.loop_code(),
             pc0: blk.pc,
@@ -2318,16 +2324,14 @@ impl Sharc {
 
     // TRLC-LINKS: REQ-SIM-002
     /// Whether the block run goes on: it stops where it leaves the block (unless it runs the
-    /// block again in place), when an external access may have scheduled an earlier bus event
-    /// (where `step` would process it), at the budget, at an interrupt latched, or when code
-    /// was written.
-    fn block_next(&mut self, r: &BlockRun, x: &UopRun, bus: &mut dyn mem::SharcBus) -> After {
-        let event_due = self.event_due(r, x, bus);
+    /// block again in place), at the budget, at an interrupt latched, or when code was written.
+    fn block_next(&mut self, r: &mut BlockRun, x: &UopRun, bus: &mut dyn mem::SharcBus) -> After {
+        self.event_budget(r, x, bus);
         let again = self.rerun_in_place(r, x);
         if x.leave && !again {
             return After::Stop;
         }
-        if event_due || r.acc >= r.budget || self.block_disturbed(r, x) {
+        if r.acc >= r.budget || self.block_disturbed(r, x) {
             return After::Stop;
         }
         if again {
@@ -2338,9 +2342,14 @@ impl Sharc {
     }
 
     // TRLC-LINKS: REQ-SIM-002
-    /// An external access may have scheduled a bus event at or before the cycle reached.
-    fn event_due(&mut self, r: &BlockRun, x: &UopRun, bus: &mut dyn mem::SharcBus) -> bool {
-        (r.xcode || x.ext_data) && self.side.cycles + r.acc >= self.event_limit(bus)
+    /// An external access may have scheduled a bus event before the end of the budget: the block
+    /// then runs only to it, where `step` would process it. The event may be due after any later
+    /// instruction, not only after one with an external access.
+    fn event_budget(&mut self, r: &mut BlockRun, x: &UopRun, bus: &mut dyn mem::SharcBus) {
+        if r.xcode || x.ext_data {
+            let left = self.event_limit(bus).saturating_sub(self.side.cycles);
+            r.budget = r.budget.min(left);
+        }
     }
 
     // TRLC-LINKS: REQ-SIM-002
@@ -2371,8 +2380,13 @@ impl Sharc {
     // TRLC-LINKS: REQ-SIM-002
     /// The instruction `x` of a block in external memory wrote to external code.
     fn ext_code_written(&self, r: &BlockRun, x: &UopRun) -> bool {
-        let gen = || self.side.ext.as_ref().and_then(|e| e.code_gen());
-        r.xcode && x.ext_data && gen() != r.xgen0
+        r.xcode && x.ext_data && self.ext_code_gen() != r.xgen0
+    }
+
+    // TRLC-LINKS: REQ-SIM-002
+    /// The code generation of the external memory.
+    fn ext_code_gen(&self) -> Option<u64> {
+        self.side.ext.as_ref().and_then(|e| e.code_gen())
     }
 
     // TRLC-LINKS: REQ-SIM-002

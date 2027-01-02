@@ -2,6 +2,7 @@
 //! Synthetic ELF32 DXE tests (CCES fixtures are local inputs, never checked in).
 use sharc::{debug::Debugger, elf, Chip, NullBus, Sharc};
 
+// TRLC-LINKS: REQ-SIM-030
 #[test]
 #[ignore = "requires local default-link CCES fixture DXE_DEFAULT"]
 fn default_link_probe() {
@@ -195,6 +196,7 @@ fn fixture(pm: bool, stride: usize) -> Vec<u8> {
     fixture_for(Chip::Adsp21371, pm, stride)
 }
 
+// TRLC-LINKS: REQ-SIM-030
 #[test]
 fn dxe_loader_supports_multiple_chips_generically() {
     for chip in [Chip::Adsp21371, Chip::Adsp21469, Chip::Adsp21489] {
@@ -258,6 +260,7 @@ fn fuzz_random_inputs(seed: &mut u64, opts: &elf::dxe::Options) {
     }
 }
 
+// TRLC-LINKS: REQ-SIM-030
 #[test]
 fn fuzz_malformed_and_mutated_dxe_inputs_never_panic() {
     let mut seed = 0x9E37_79B9_7F4A_7C15u64;
@@ -274,6 +277,7 @@ fn fuzz_malformed_and_mutated_dxe_inputs_never_panic() {
     }
 }
 
+// TRLC-LINKS: REQ-SIM-030
 #[test]
 fn data_widths_symbols_and_debugger() {
     for (pm, stride) in [(true, 6), (false, 5), (false, 4)] {
@@ -299,6 +303,7 @@ fn data_widths_symbols_and_debugger() {
     }
 }
 
+// TRLC-LINKS: REQ-SIM-030
 #[test]
 fn rejects_ambiguous_and_malformed_images() {
     let b = fixture(false, 5);
@@ -324,6 +329,7 @@ fn rejects_ambiguous_and_malformed_images() {
     assert_eq!(d.sim.chip(), Chip::Adsp21469);
 }
 
+// TRLC-LINKS: REQ-SIM-030
 #[test]
 fn nobits_requires_explicit_initialization_policy() {
     use sharc::mem::Width;
@@ -352,6 +358,7 @@ fn nobits_requires_explicit_initialization_policy() {
     }
 }
 
+// TRLC-LINKS: REQ-SIM-030
 #[test]
 fn invalid_destination_does_not_partially_load() {
     let mut b = fixture(false, 5);
@@ -420,6 +427,7 @@ fn check_session_preserved(chip: Chip) {
     );
 }
 
+// TRLC-LINKS: REQ-SIM-030
 #[test]
 fn rejected_dxe_preserves_debugger_session_across_device_switch() {
     for chip in Chip::ALL {
@@ -477,6 +485,7 @@ fn check_resident_rejections(bytes: &[u8], options: &elf::dxe::Options) {
     assert!(options.no_init.is_empty() || elf::parse(bytes).is_err());
 }
 
+// TRLC-LINKS: REQ-SIM-030
 #[test]
 #[ignore = "requires DXE_DSP1, its DXE_DSP1_NO_INIT section index, and DXE_DSP2"]
 fn resident_images_reach_main() {

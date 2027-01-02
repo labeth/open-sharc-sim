@@ -41,16 +41,16 @@ impl View {
     // TRLC-LINKS: REQ-SIM-043
     /// The view a command names (`w8` .. `w64`, `f40`).
     pub fn parse(s: &str) -> Option<View> {
-        Some(match s {
-            "w8" => View::Byte,
-            "w16" => View::Short,
-            "w32" => View::Word,
-            "w40" => View::Ext40,
-            "w48" => View::Word48,
-            "w64" => View::Long,
-            "f40" => View::Double40,
-            _ => return None,
-        })
+        let named = [
+            ("w8", View::Byte),
+            ("w16", View::Short),
+            ("w32", View::Word),
+            ("w40", View::Ext40),
+            ("w48", View::Word48),
+            ("w64", View::Long),
+            ("f40", View::Double40),
+        ];
+        named.into_iter().find(|n| n.0 == s).map(|n| n.1)
     }
 
     // TRLC-LINKS: REQ-SIM-043
@@ -62,6 +62,20 @@ impl View {
             Width::W48 => View::Word48,
             Width::W64 => View::Long,
         }
+    }
+
+    // TRLC-LINKS: REQ-SIM-043
+    /// The access that reaches the unit outside byte space, and the place of its low bit there;
+    /// `None` for those no single access reaches.
+    fn access(self) -> Option<(Width, u32)> {
+        Some(match self {
+            View::Byte | View::Double40 => return None,
+            View::Short => (Width::W16, 0),
+            View::Word => (Width::W32, 0),
+            View::Ext40 => (Width::W48, 8),
+            View::Word48 => (Width::W48, 0),
+            View::Long => (Width::W64, 0),
+        })
     }
 
     // TRLC-LINKS: REQ-SIM-043
@@ -223,35 +237,42 @@ impl Debugger {
     /// The unit `v` at `addr`, without side effects; `None` where the core has no such memory.
     pub fn peek(&mut self, addr: u32, v: View) -> Option<u64> {
         if v == View::Double40 {
-            let next = addr.checked_add(self.stride(addr, v) / 2)?;
-            let first = self.peek(addr, View::Word)?;
-            return Some(double40(first, self.peek(next, View::Word)?));
+            let (first, second) = self.peek_words(addr, self.stride(addr, v) / 2)?;
+            return Some(double40(first, second));
         }
         if self.is_byte(addr) {
             return self.peek_byte_space(addr, v);
         }
         if v == View::Long && self.stride(addr, v) == 2 {
             // (the core would ignore an odd address's low bit, PGR 6-8; a user means the pair)
-            let first = self.peek(addr, View::Word)?;
-            return Some(self.peek(addr.checked_add(1)?, View::Word)? << 32 | first);
+            let (first, second) = self.peek_words(addr, 1)?;
+            return Some(second << 32 | first);
         }
-        let (w, sh) = match v {
-            View::Byte | View::Double40 => return None,
-            View::Short => (Width::W16, 0),
-            View::Word => (Width::W32, 0),
-            View::Ext40 => (Width::W48, 8),
-            View::Word48 => (Width::W48, 0),
-            View::Long => (Width::W64, 0),
-        };
-        if let (Some(p), Space::Iop) = (self.sim.plus_state(), mem::space(addr)) {
-            match addr {
-                ext::SHL1C_CFG => return Some(p.shl1c_cfg.into()),
-                ext::SHBTB_CFG => return Some(p.shbtb_cfg.into()),
-                ext::SHDBG_SECI_ID => return Some(p.sec.csid().into()),
-                _ => {}
-            }
+        let (w, sh) = v.access()?;
+        if let Some(x) = self.peek_core_register(addr) {
+            return Some(x.into());
         }
         self.read_mem(addr, w, 1)[0].map(|x| x >> sh)
+    }
+
+    // TRLC-LINKS: REQ-SIM-043
+    /// The normal words at `addr` and `step` addresses on.
+    fn peek_words(&mut self, addr: u32, step: u32) -> Option<(u64, u64)> {
+        let next = addr.checked_add(step)?;
+        Some((self.peek(addr, View::Word)?, self.peek(next, View::Word)?))
+    }
+
+    // TRLC-LINKS: REQ-SIM-043
+    /// The register of the SHARC+ core at `addr` of IOP space, if it is one of those kept
+    /// outside the memory.
+    fn peek_core_register(&self, addr: u32) -> Option<u32> {
+        let p = self.sim.plus_state()?;
+        match addr {
+            ext::SHL1C_CFG => Some(p.shl1c_cfg),
+            ext::SHBTB_CFG => Some(p.shbtb_cfg),
+            ext::SHDBG_SECI_ID => Some(p.sec.csid()),
+            _ => None,
+        }
     }
 
     // TRLC-LINKS: REQ-SIM-043
@@ -301,21 +322,14 @@ impl Debugger {
             return self.poke(addr, View::Word, x & 0xFFFF_FFFF)
                 && self.poke(addr + 1, View::Word, x >> 32);
         }
-        let w = match v {
-            View::Byte | View::Double40 => return false,
-            View::Short => Width::W16,
-            View::Word => Width::W32,
-            View::Long => Width::W64,
-            View::Word48 => Width::W48,
-            View::Ext40 => {
-                let Some(old) = self.peek(addr, View::Word48) else {
-                    return false;
-                };
-                let both = x << 8 | old & 0xFF;
-                return self.sim.side.dma_write(addr, Width::W48, both);
-            }
+        let Some((w, sh)) = v.access() else {
+            return false;
         };
-        self.sim.side.dma_write(addr, w, x)
+        if sh == 0 {
+            return self.sim.side.dma_write(addr, w, x);
+        }
+        let old = self.peek(addr, View::Word48);
+        old.is_some_and(|old| self.sim.side.dma_write(addr, w, x << sh | old & 0xFF))
     }
 
     // TRLC-LINKS: REQ-SIM-043
@@ -521,20 +535,41 @@ mod tests {
         }
     }
 
-    // TRLC-LINKS: REQ-SIM-043
-    /// Byte addresses (ADSP-2156x): words four apart, single bytes, and a two-word 40-bit value.
-    #[test]
-    fn byte_space() {
+    /// An ADSP-2156x with two words written, the first at its normal-word address and the
+    /// second at its byte address.
+    fn two_words() -> Debugger {
         let mut d = debugger(Cpu::Adsp2156x);
         assert!(d.poke(0xB_0000, View::Word, 0x8877_6655));
         assert!(d.poke(0x2C_0004, View::Word, 0x1234_5678));
+        d
+    }
+
+    // TRLC-LINKS: REQ-SIM-043
+    /// Byte addresses (ADSP-2156x): words four apart, and single bytes.
+    #[test]
+    fn byte_space() {
+        let mut d = two_words();
         assert_eq!(d.stride(0x2C_0000, View::Word), 4);
         assert_eq!(d.peek(0xB_0001, View::Word), Some(0x1234_5678));
         assert_eq!(d.peek(0x2C_0001, View::Byte), Some(0x66));
+    }
+
+    // TRLC-LINKS: REQ-SIM-043
+    /// Bytes across two words of byte space: read, and written with their neighbours kept.
+    #[test]
+    fn bytes_across_words() {
+        let mut d = two_words();
         assert_eq!(d.read_bytes(0x2C_0000, 3, 3).data, [0x88, 0x78, 0x56]);
         assert!(d.write_bytes(0x2C_0000, 3, &[1, 2]));
         assert_eq!(d.peek(0xB_0000, View::Long), Some(0x1234_5602_0177_6655));
-        // a pair of words at an odd address is that pair
+    }
+
+    // TRLC-LINKS: REQ-SIM-043
+    /// Two words as one value: a long word at an odd address, and a two-word 40-bit value in
+    /// external and in L2 memory.
+    #[test]
+    fn byte_space_pairs() {
+        let mut d = debugger(Cpu::Adsp2156x);
         assert!(d.poke(0xB_0001, View::Long, 0xA_0000_000B));
         let pair = [0xB_0001, 0xB_0002].map(|a| d.peek(a, View::Word));
         assert_eq!(pair, [Some(0xB), Some(0xA)]);
@@ -543,7 +578,13 @@ mod tests {
         for a in [0x800_0000, 0x2000_0000] {
             assert_eq!(d.peek(a, View::Double40), Some(0x3D_CCCC_CCCD), "{a:#x}");
         }
-        // a hole of the map, and no byte space on the ADSP-2146x
+    }
+
+    // TRLC-LINKS: REQ-SIM-043
+    /// A hole of the map, and no byte space on the ADSP-2146x.
+    #[test]
+    fn no_memory_there() {
+        let mut d = debugger(Cpu::Adsp2156x);
         assert_eq!(d.peek(0x27_0000, View::Word), None);
         assert_eq!(debugger(Cpu::Adsp2146x).peek(0x2C_0000, View::Word), None);
     }

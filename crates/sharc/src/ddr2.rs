@@ -257,6 +257,7 @@ impl ExtMem for SdramX16 {
 mod tests {
     use super::*;
 
+    // TRLC-LINKS: REQ-SIM-002
     #[test]
     fn sdram_bank_limits_and_instruction_packing() {
         let mut m = Sdram21371::default();

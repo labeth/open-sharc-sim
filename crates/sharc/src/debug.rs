@@ -168,6 +168,7 @@ impl Setup {
 
 /// A debugging session on one core.
 // TRLC-LINKS: REQ-SIM-040
+#[derive(Debug)]
 pub struct Debugger {
     pub sim: Sharc,
     pub info: Option<DebugInfo>,
@@ -388,8 +389,9 @@ impl Debugger {
     }
 
     // TRLC-LINKS: REQ-SIM-043
-    /// Run until a breakpoint, idle, error, or `max_cycles`.
+    /// Run until a breakpoint (also an EMUIDLE in the program, PGR 8-6), idle, error, or `max_cycles`.
     pub fn cont(&mut self, bus: &mut dyn SharcBus, max_cycles: u64) -> Halt {
+        self.sim.software_breakpoints = true;
         let x = self.sim.run(bus, max_cycles, None);
         match x.reason {
             Stop::Breakpoint(a) => Halt::Breakpoint(a),
@@ -426,11 +428,12 @@ impl Debugger {
     // TRLC-LINKS: REQ-SIM-043
     /// One instruction; the halt it causes, if any.
     fn step_one(&mut self, bus: &mut dyn SharcBus) -> Option<Halt> {
+        self.sim.software_breakpoints = true;
         match self.sim.step(bus) {
             Ok(_) | Err(Stop::Budget) => None,
             Err(Stop::Idle) => Some(Halt::Idle),
             Err(Stop::Breakpoint(a)) => Some(Halt::Breakpoint(a)),
-            Err(Stop::EmuIdle) => Some(Halt::Step),
+            Err(Stop::EmuIdle) => Some(Halt::Breakpoint(self.sim.core.pc)),
             Err(Stop::Halt(m)) => Some(Halt::Error(m)),
         }
     }

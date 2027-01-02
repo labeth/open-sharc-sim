@@ -930,7 +930,7 @@ pub trait SharcBus {
     fn iop_read(&mut self, addr: u32, side: &mut CoreSide) -> u32;
     fn iop_write(&mut self, addr: u32, v: u32, side: &mut CoreSide);
     // TRLC-LINKS: REQ-SIM-002, REQ-SIM-010
-    /// The access would hang the core (full/empty buffer, HWR 11-41): retry later.
+    /// The access would hang the core (full/empty buffer, HWR 11-44): retry later.
     fn iop_stall(&mut self, _addr: u32, _write: bool) -> bool {
         false
     }
@@ -943,6 +943,7 @@ pub trait SharcBus {
     fn ext_write(&mut self, _wr: MemWrite, _side: &mut CoreSide) -> bool {
         false
     }
+    // TRLC-LINKS: REQ-SIM-002
     /// Controller gate for CPU accesses. Debugger reads bypass the controller.
     fn ext_enabled(&mut self, _addr: u32, _write: bool, _side: &mut CoreSide) -> bool {
         true

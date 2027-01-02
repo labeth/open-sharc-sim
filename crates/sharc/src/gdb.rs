@@ -221,6 +221,7 @@ fn mem_write(s: &mut Sharc, addr: u32, data: &[u8]) -> bool {
 /// An RSP session on one stream.
 // TRLC-LINKS: REQ-SIM-040
 // ENGMODEL-LINKS: FU-GDB, IF-GDB-RSP
+#[derive(Debug)]
 pub struct GdbStub<S: Read + Write> {
     io: S,
     /// Cycle budget per `c` slice (the stub checks for a break byte between slices only when the
@@ -316,6 +317,7 @@ impl<S: Read + Write> GdbStub<S> {
     // TRLC-LINKS: REQ-SIM-043
     /// Handle one packet; `None` ends the session.
     pub fn handle(&mut self, p: &str, sim: &mut Sharc, bus: &mut dyn SharcBus) -> Option<String> {
+        sim.software_breakpoints = true;
         match p.as_bytes().first().copied().unwrap_or(0) {
             b'k' => None,
             b'D' => {

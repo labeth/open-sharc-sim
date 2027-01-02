@@ -2,6 +2,10 @@
 //! ELF loading, debugger and profiler tests on programs built by the open toolchain
 //! (sharc-as -g, sharc-ld with the default ADSP-21469 memory map).
 
+#[path = "common/elf.rs"]
+mod elf;
+
+use elf::build;
 use sharc::debug::{Debugger, Halt, StepKind};
 use sharc::profile::Profiler;
 use sharc::{NullBus, Sharc};
@@ -44,32 +48,6 @@ _result:
     .space 1;
 ";
 
-/// Assemble (with line info) and link `src` for the ADSP-21469; returns the ELF bytes.
-pub fn build(src: &str) -> Vec<u8> {
-    let opts = sharc_as::Options {
-        debug: true,
-        ..Default::default()
-    };
-    let (obj, d) = sharc_as::assemble_str("prog.s", src, &opts);
-    let obj = obj.unwrap_or_else(|| panic!("assembly failed: {:?}", d.errors));
-    let memtext = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../../open-sharc-toolchain/crates/sharc-ld/mem/adsp21469.mem"
-    ))
-    .unwrap();
-    let mem = sharc_ld::memory::MemoryMap::parse(&memtext).unwrap();
-    let out = sharc_ld::link(
-        &[sharc_ld::Input {
-            name: "prog.s".into(),
-            obj,
-        }],
-        &mem,
-        &sharc_ld::Options::default(),
-    )
-    .unwrap_or_else(|e| panic!("link: {}", e.0));
-    out.exe.to_bytes()
-}
-
 fn line_of(src: &str, text: &str) -> u32 {
     src.lines().position(|l| l.trim() == text).expect("line") as u32 + 1
 }
@@ -85,6 +63,31 @@ fn elf_runs_to_completion() {
     let r = d.lookup("_result").unwrap();
     assert_eq!(d.sim.read_dm32(r), Some(26));
     assert_eq!((d.sim.core.pe[0].r[5] >> 8) as u32, 260);
+}
+
+// TRLC-LINKS: REQ-SIM-043
+#[test]
+fn emuidle_is_a_breakpoint_for_a_debugger() {
+    // a software breakpoint stops under an emulator and is a NOP without one (PGR 8-6)
+    let src = PROG.replace("    R4 = 5;", "    EMUIDLE;\n    R4 = 5;");
+    let elf = build(&src);
+    let mut d = Debugger::new(Sharc::new(450_000_000));
+    d.load_elf(&elf).unwrap();
+    let mut alone = d.sim.clone();
+    let mut bus = NullBus;
+    let Halt::Breakpoint(at) = d.cont(&mut bus, 10_000) else {
+        panic!("did not stop");
+    };
+    assert_eq!(d.where_is(at).2, Some(line_of(&src, "R4 = 5;")));
+    assert_eq!(d.cont(&mut bus, 10_000), Halt::Idle);
+    // and in a step over lines, from the start
+    d.sim = alone.clone();
+    let h = (0..20).find_map(|_| match d.step(&mut bus, StepKind::Over, 1000) {
+        Halt::Step => None,
+        h => Some(h),
+    });
+    assert_eq!(h, Some(Halt::Breakpoint(at)));
+    assert_eq!(alone.run(&mut bus, 10_000, None).reason, sharc::Stop::Idle);
 }
 
 #[test]
@@ -218,7 +221,7 @@ fn dap_requests(prog: &std::path::Path, l: u32) -> Vec<String> {
     vec![
         r#"{"seq":1,"type":"request","command":"initialize","arguments":{"adapterID":"sharc"}}"#.to_string(),
         format!(r#"{{"seq":2,"type":"request","command":"launch","arguments":{{"program":"{}","stopOnEntry":false}}}}"#, prog.display()),
-        format!(r#"{{"seq":3,"type":"request","command":"setBreakpoints","arguments":{{"source":{{"path":"/home/user/proj/prog.s"}},"breakpoints":[{{"line":{l}}}]}}}}"#),
+        format!(r#"{{"seq":3,"type":"request","command":"setBreakpoints","arguments":{{"source":{{"path":"/proj/prog.s"}},"breakpoints":[{{"line":{l}}}]}}}}"#),
         r#"{"seq":4,"type":"request","command":"configurationDone"}"#.to_string(),
         r#"{"seq":5,"type":"request","command":"stackTrace","arguments":{"threadId":1}}"#.to_string(),
         r#"{"seq":6,"type":"request","command":"scopes","arguments":{"frameId":0}}"#.to_string(),

@@ -1,7 +1,7 @@
 // ENGMODEL-OWNER-UNIT: FU-SHARC
 //! The ADSP-2146x core state saves to the same bytes as before the SHARC+ target switch
 //! existed: a fixed program's snapshot hashes to the value recorded on the simulator without
-//! SHARC+ support (main 54ac287).
+//! SHARC+ support.
 #![cfg(feature = "snapshot")]
 
 mod common;
@@ -40,5 +40,5 @@ fn snapshot_bytes_of_a_2146x_run_are_unchanged() {
     assert_eq!(fnv(&b), GOLDEN);
 }
 
-/// FNV-1a of the snapshot bytes on main 54ac287.
+/// FNV-1a of the snapshot bytes without SHARC+ support.
 const GOLDEN: u64 = 0xc2a8_ca52_090a_4f53;

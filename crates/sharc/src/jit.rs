@@ -78,6 +78,8 @@ pub struct Compiled {
     pub n: usize,
     /// Loop end address the body was compiled for.
     pub end: u32,
+    /// Compiled for a counter loop (counts CURLCNTR down).
+    pub lce: bool,
     /// The compute mode the code assumes (inline arithmetic is specialised on it).
     pub mode: Mode,
     /// Index registers compiled as guarded (`Sharc::buffer_guards`).
@@ -98,6 +100,7 @@ impl Clone for Compiled {
             f: self.f,
             n: self.n,
             end: self.end,
+            lce: self.lce,
             mode: self.mode,
             guards: self.guards,
             simd: self.simd,
@@ -386,6 +389,7 @@ mod imp {
                 f,
                 n: ops.len(),
                 end: spec.end,
+                lce: spec.lce,
                 mode: spec.mode,
                 guards: spec.guards,
                 simd: spec.simd,
@@ -563,7 +567,7 @@ mod imp {
     // TRLC-LINKS: REQ-SIM-002
     /// Load a value of type `t` at `base + off`.
     fn ld(b: &mut FunctionBuilder, t: types::Type, (base, off): (Value, usize)) -> Value {
-        b.ins().load(t, fl(), base, off as i32)
+        b.ins().load(t, fl(), base, disp(off))
     }
 
     // TRLC-LINKS: REQ-SIM-002
@@ -615,12 +619,23 @@ mod imp {
     }
 
     // TRLC-LINKS: REQ-SIM-002
+    /// The displacement of a field: an instruction holds it in 32 bits.
+    fn disp(off: usize) -> i32 {
+        i32::try_from(off).expect("a structure of the core is smaller than 2 GiB")
+    }
+
+    // TRLC-LINKS: REQ-SIM-002
     fn dag_off(field: usize, n: u8) -> i32 {
-        (field + 4 * n as usize) as i32
+        disp(field + 4 * usize::from(n))
     }
     // TRLC-LINKS: REQ-SIM-002
     fn r_off(n: u8) -> i32 {
-        (offset_of!(Pe, r) + 8 * (n & 15) as usize) as i32
+        disp(r_at(usize::from(n & 15)))
+    }
+    // TRLC-LINKS: REQ-SIM-002
+    /// Where a PE holds its data register `n`.
+    fn r_at(n: usize) -> usize {
+        offset_of!(Pe, r) + 8 * n
     }
 
     // TRLC-LINKS: REQ-SIM-002
@@ -654,7 +669,7 @@ mod imp {
             std::array::from_fn(|k| {
                 let x = b.declare_var(T64);
                 if q < pes && gs.used_r >> k & 1 != 0 {
-                    let off = q * size_of::<Pe>() + r_off(k as u8) as usize;
+                    let off = q * size_of::<Pe>() + r_at(k);
                     let v = ld(b, T64, (pe, off));
                     b.def_var(x, v);
                 }
@@ -765,7 +780,7 @@ mod imp {
             let p = self
                 .b
                 .ins()
-                .load(T64, fl(), self.ctx, offset_of!(Ctx, pe) as i32);
+                .load(T64, fl(), self.ctx, disp(offset_of!(Ctx, pe)));
             if self.cur == 0 {
                 p
             } else {
@@ -778,7 +793,7 @@ mod imp {
         fn dag_p(&mut self) -> Value {
             self.b
                 .ins()
-                .load(T64, fl(), self.ctx, offset_of!(Ctx, dag) as i32)
+                .load(T64, fl(), self.ctx, disp(offset_of!(Ctx, dag)))
         }
         // TRLC-LINKS: REQ-SIM-002
         /// A DAG register that is constant during the call (M, L, B), read where used.
@@ -822,9 +837,7 @@ mod imp {
                 self.b.ins().store(fl(), v, pe, r_off(k));
             }
             let a = self.get(self.astat[self.cur]);
-            self.b
-                .ins()
-                .store(fl(), a, pe, offset_of!(Pe, astat) as i32);
+            self.b.ins().store(fl(), a, pe, disp(offset_of!(Pe, astat)));
         }
         // TRLC-LINKS: REQ-SIM-002
         fn reload_pe(&mut self) {
@@ -837,7 +850,7 @@ mod imp {
             let a = self
                 .b
                 .ins()
-                .load(T32, fl(), pe, offset_of!(Pe, astat) as i32);
+                .load(T32, fl(), pe, disp(offset_of!(Pe, astat)));
             self.set(self.astat[self.cur], a);
         }
         // TRLC-LINKS: REQ-SIM-002
@@ -953,7 +966,7 @@ mod imp {
             let cp = self
                 .b
                 .ins()
-                .load(T64, fl(), self.ctx, offset_of!(Ctx, count) as i32);
+                .load(T64, fl(), self.ctx, disp(offset_of!(Ctx, count)));
             self.b.ins().store(fl(), c, cp, 0);
             self.store_outputs();
             self.b.ins().return_(&[code]);
@@ -967,12 +980,12 @@ mod imp {
             let budget = self
                 .b
                 .ins()
-                .load(T64, fl(), ctx, offset_of!(Ctx, budget) as i32);
+                .load(T64, fl(), ctx, disp(offset_of!(Ctx, budget)));
             let rem = self.get(self.rem);
             let acc = self.b.ins().isub(budget, rem);
             self.b
                 .ins()
-                .store(fl(), acc, ctx, offset_of!(Ctx, acc) as i32);
+                .store(fl(), acc, ctx, disp(offset_of!(Ctx, acc)));
             let start = self.get(self.start);
             let last = self.b.ins().isub(budget, start);
             self.b.ins().store(
@@ -984,7 +997,7 @@ mod imp {
             let p = self.get(self.pushed);
             self.b
                 .ins()
-                .store(fl(), p, ctx, offset_of!(Ctx, ringn) as i32);
+                .store(fl(), p, ctx, disp(offset_of!(Ctx, ringn)));
         }
 
         // TRLC-LINKS: REQ-SIM-002
@@ -1117,7 +1130,7 @@ mod imp {
                 T64,
                 fl(),
                 self.ctx,
-                (offset_of!(Ctx, ibase) + 8 * m.i as usize) as i32,
+                disp(offset_of!(Ctx, ibase) + 8 * m.i as usize),
             );
             let p = self.b.ins().iadd(base, off);
             Mv { m, p, ni }
@@ -1146,7 +1159,7 @@ mod imp {
             let imdw = self
                 .b
                 .ins()
-                .load(T32, fl(), self.ctx, offset_of!(Ctx, imdw) as i32);
+                .load(T32, fl(), self.ctx, disp(offset_of!(Ctx, imdw)));
             let sh = self.b.ins().ushr(imdw, blk);
             let bit = self.b.ins().band_imm_u(sh, 1);
             self.bail_if(bit, bail.exit, bail.k);
@@ -1254,7 +1267,7 @@ mod imp {
             let cb = self
                 .b
                 .ins()
-                .load(T32, fl(), self.ctx, offset_of!(Ctx, cbuf) as i32);
+                .load(T32, fl(), self.ctx, disp(offset_of!(Ctx, cbuf)));
             let cbz = self.b.ins().icmp_imm_u(IntCC::NotEqual, cb, 0);
             self.b.ins().band(lnz, cbz)
         }
@@ -1456,15 +1469,10 @@ mod imp {
             self.put_astat(A::ALU, f);
             // STKY lives in memory (only overflow sets AOS)
             let pe = self.pe_p();
-            let st = self
-                .b
-                .ins()
-                .load(T32, fl(), pe, offset_of!(Pe, stky) as i32);
+            let st = self.b.ins().load(T32, fl(), pe, disp(offset_of!(Pe, stky)));
             let aos = self.flag(v, S::AOS);
             let st = self.b.ins().bor(st, aos);
-            self.b
-                .ins()
-                .store(fl(), st, pe, offset_of!(Pe, stky) as i32);
+            self.b.ins().store(fl(), st, pe, disp(offset_of!(Pe, stky)));
             self.set_reg32(rn, r);
             true
         }
@@ -1770,11 +1778,11 @@ mod imp {
         fn store_ring_at(&mut self, k: usize, (e, ey): (Value, Option<Value>)) {
             self.b
                 .ins()
-                .store(fl(), e, self.ctx, (offset_of!(Ctx, ringp) + 8 * k) as i32);
+                .store(fl(), e, self.ctx, disp(offset_of!(Ctx, ringp) + 8 * k));
             if let Some(ey) = ey {
                 self.b
                     .ins()
-                    .store(fl(), ey, self.ctx, (offset_of!(Ctx, ringpy) + 8 * k) as i32);
+                    .store(fl(), ey, self.ctx, disp(offset_of!(Ctx, ringpy) + 8 * k));
             }
         }
 
@@ -1784,13 +1792,11 @@ mod imp {
             let ri = self.b.ins().band_imm_u(p, 3);
             let ri = self.b.ins().ishl_imm_u(ri, 3);
             let ra = self.b.ins().iadd(self.ctx, ri);
-            self.b
-                .ins()
-                .store(fl(), e, ra, offset_of!(Ctx, ring) as i32);
+            self.b.ins().store(fl(), e, ra, disp(offset_of!(Ctx, ring)));
             if let Some(ey) = ey {
                 self.b
                     .ins()
-                    .store(fl(), ey, ra, offset_of!(Ctx, ringy) as i32);
+                    .store(fl(), ey, ra, disp(offset_of!(Ctx, ringy)));
             }
         }
 

@@ -63,25 +63,34 @@ fn rd(s: &Sharc, a: u32, w: Width) -> u64 {
     s.side.mem.read(a, w).unwrap()
 }
 
+/// The run met nothing the simulator does not model.
+fn assert_modelled(s: &Sharc) {
+    assert!(s.side.unimpl.is_empty(), "{:?}", s.side.unimpl);
+}
+
+/// A store and a load of R4 at `a` in block `b`, over DM or PM, with the bit of block `bit` set.
+fn block_moves_by_its_bit(bit: usize, (b, a): (usize, u32), (st, ld): (Xfer, Xfer)) {
+    let moves = [abs_move(st, Ureg::r(4), a), abs_move(ld, Ureg::r(6), a)];
+    let s = run_plus(&with_sysctl(SC::IIVT | SC::IMDW0 << bit, &moves));
+    let (reg, width, stored) = if b == bit {
+        (X, Width::W48, X48)
+    } else {
+        (X & !0xFF, Width::W32, X >> 8)
+    };
+    let got = (s.core.pe[0].r[6], rd(&s, a, width));
+    assert_eq!(got, (reg, stored), "bit {bit} block {b}");
+    assert_modelled(&s);
+}
+
 // TRLC-LINKS: REQ-SIM-008, REQ-SIM-103
 /// IMDWBLKn makes the data-register accesses of block n 40-bit, over DM and PM, and of no
 /// other block.
 #[test]
 fn each_bit_covers_its_l1_block() {
     for bit in 0..4 {
-        for (b, a) in BLOCKS.into_iter().enumerate() {
-            for (st, ld) in [(DM_WRITE, DM_READ), (PM_WRITE, PM_READ)] {
-                let moves = [abs_move(st, Ureg::r(4), a), abs_move(ld, Ureg::r(6), a)];
-                let s = run_plus(&with_sysctl(SC::IIVT | SC::IMDW0 << bit, &moves));
-                let want = if b == bit { X } else { X & !0xFF };
-                assert_eq!(s.core.pe[0].r[6], want, "bit {bit} block {b}");
-                if b == bit {
-                    assert_eq!(rd(&s, a, Width::W48), X48);
-                } else {
-                    assert_eq!(rd(&s, a, Width::W32), X >> 8);
-                }
-                assert!(s.side.unimpl.is_empty(), "{:?}", s.side.unimpl);
-            }
+        for block in BLOCKS.into_iter().enumerate() {
+            block_moves_by_its_bit(bit, block, (DM_WRITE, DM_READ));
+            block_moves_by_its_bit(bit, block, (PM_WRITE, PM_READ));
         }
     }
 }
@@ -125,12 +134,12 @@ fn paired_32_and_40_bit_moves() {
         dual(Op::None, (false, 5, 5, 6), (false, 9, 9, 7)),
     ];
     let s = run_plus(&prog);
-    assert_eq!(rd(&s, 0xB_8000, Width::W32), X >> 8);
-    assert_eq!(rd(&s, 0x9_0500, Width::W48), Y48);
+    let stored = (rd(&s, 0xB_8000, Width::W32), rd(&s, 0x9_0500, Width::W48));
+    assert_eq!(stored, (X >> 8, Y48));
     assert_eq!((s.core.pe[0].r[6], s.core.pe[0].r[7]), (X & !0xFF, Y));
-    assert_eq!(s.reg(Ureg::i(9)), 0x9_0501);
-    assert_eq!(s.core.sysctl, SC::IIVT | SC::IMDW0);
-    assert!(s.side.unimpl.is_empty(), "{:?}", s.side.unimpl);
+    let left = (s.reg(Ureg::i(9)), s.core.sysctl);
+    assert_eq!(left, (0x9_0501, SC::IIVT | SC::IMDW0));
+    assert_modelled(&s);
 }
 
 // TRLC-LINKS: REQ-SIM-008, REQ-SIM-103
@@ -207,8 +216,9 @@ fn effect_latency() {
     // one more cycle: the PM access misses the conflict cache (table 4-35 row 1)
     assert_eq!(run_to(&mut s, CODE + 7, 1 + 1), 1 + 5 + 1);
     assert_eq!(run_to(&mut s, CODE + 9, 5), 2);
-    assert_eq!(rd(&s, a, Width::W32), X >> 8, "in the writing instruction");
-    assert_eq!(rd(&s, a + 4, Width::W32), X >> 8, "one later");
+    // in the writing instruction, and one later
+    let old = [a, a + 4].map(|a| rd(&s, a, Width::W32));
+    assert_eq!(old, [X >> 8; 2]);
     assert_eq!(rd(&s, a + 8, Width::W48), X48, "two later");
 }
 
@@ -314,10 +324,10 @@ fn simd_accesses_are_explicit_only() {
         s.write_dm32(BLOCKS[3], &[0x55, 0x66]).unwrap();
         run_to(&mut s, code_end(&prog), 60);
         assert_eq!((s.core.pe[0].r[8], s.core.pe[1].r[8]), (Y, 0), "x{scale}");
-        assert_eq!(rd(&s, w + 2, Width::W48), X48, "x{scale}");
-        assert_eq!(s.core.ustat[1], 2, "x{scale}");
+        let kept = (rd(&s, w + 2, Width::W48), s.core.ustat[1]);
+        assert_eq!(kept, (X48, 2), "x{scale}");
         assert_eq!((fx(&s, 9), sfx(&s, 9)), (0x55, 0x66), "x{scale}");
-        assert!(s.side.unimpl.is_empty(), "{:?}", s.side.unimpl);
+        assert_modelled(&s);
     }
 }
 

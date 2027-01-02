@@ -79,7 +79,7 @@ fn ceil_cycles(ps: Ps) -> u64 {
 fn run(prog: &[u64], bus: &mut Ddr2Bus) -> (u64, sharc::Sharc) {
     let mut s = machine(prog);
     s.side.ext = Some(Box::new(Ddr2X16::default()));
-    let end = code_end(prog);
+    let end = after(prog);
     let mut c = 0;
     for _ in 0..10_000 {
         if s.core.pc == end {
@@ -102,7 +102,7 @@ fn baseline(prog: &[u64]) -> u64 {
     }
     let mut s = machine(prog);
     s.side.ext = Some(Box::new(Ddr2X16::default()));
-    let end = code_end(prog);
+    let end = after(prog);
     let mut c = 0;
     while s.core.pc != end {
         c += s.step(&mut Zero).unwrap() as u64;
@@ -167,6 +167,32 @@ fn port_held_by_dma() {
         ceil_cycles(40_000 - bus.log[0].2 + T_RP_RCD + T_CL)
     );
     let _ = s;
+}
+
+// TRLC-LINKS: REQ-SIM-009, REQ-SIM-010
+#[test]
+fn undefined_opcode_pays_its_external_fetch() {
+    // reported and treated as a NOP: its fetch takes the time of a NOP's, and none of it is
+    // charged to the next instruction
+    let cycles = |word: u64| {
+        let mut s = machine(&[]);
+        s.side.ext = Some(Box::new(Ddr2X16::default()));
+        for (k, w) in (0u32..).zip([word, 0]) {
+            for n in 0..3u32 {
+                let a = 3 * (EXT + k) + n;
+                let e = s.side.ext.as_mut().unwrap();
+                e.write(a, Width::W16, (w >> (16 * n)) & 0xFFFF);
+            }
+        }
+        s.core.pc = EXT;
+        let mut bus = Ddr2Bus::default();
+        [s.step(&mut bus).unwrap(), s.step(&mut bus).unwrap()]
+    };
+    let undefined = (0..0x1_0000u64)
+        .map(|k| k << 32)
+        .find(|&w| sharc_isa::decode(w, sharc_isa::Space::Isa).is_err())
+        .unwrap();
+    assert_eq!(cycles(undefined), cycles(0));
 }
 
 // TRLC-LINKS: REQ-SIM-010
@@ -468,4 +494,86 @@ fn external_data_moves_in_blocks() {
             assert_eq!(out[0].3, out[k].3, "ext code {in_ext} tier {k}: memory");
         }
     }
+}
+
+/// A bus on which every external access makes an event due 300 ns later, as a controller does
+/// that answers by DMA; it notes when the core lets it handle the event.
+#[derive(Default)]
+struct EventBus {
+    due: Option<Ps>,
+    handled: Vec<(Ps, Ps, u64)>,
+}
+
+impl SharcBus for EventBus {
+    fn iop_read(&mut self, _a: u32, _s: &mut CoreSide) -> u32 {
+        0
+    }
+    fn iop_write(&mut self, _a: u32, _v: u32, _s: &mut CoreSide) {}
+    fn ext_wait(&mut self, acc: sharc::ExtTiming, _side: &mut CoreSide) -> Ps {
+        self.due.get_or_insert(acc.at + 300_000);
+        T_CL
+    }
+    fn next_event(&mut self) -> Option<Ps> {
+        self.due
+    }
+    fn run_until(&mut self, t: Ps, side: &mut CoreSide) {
+        if let Some(d) = self.due.take_if(|d| *d <= t) {
+            self.handled.push((d, t, side.cycles));
+        }
+    }
+}
+
+/// 40 passes of an inner loop that sums 32 words: the first 20 from internal memory, the others
+/// from external memory at the same instructions.
+fn sum_loop_program() -> Vec<u64> {
+    use sharc_isa::compute::AluOp;
+    let inner = [
+        mem3((T, Op::None), DM_READ, (Ureg::r(0), post(0, 0))),
+        comp(alu(AluOp::Add, [2, 2, 0])),
+    ];
+    let mut outer = vec![mov(Ureg::i(0), Ureg::r(10)), do_lce(32, 2)];
+    outer.extend(inner);
+    outer.extend([
+        comp(alu(AluOp::Sub, [12, 12, 13])),
+        mov_if(sharc_isa::Cond::EQ, Ureg::r(10), Ureg::r(11)),
+        nop(),
+        nop(),
+    ]);
+    let mut prog = vec![
+        li(Ureg::m(0), 1),
+        li(Ureg::r(10), DATA),
+        li(Ureg::r(11), EXT),
+        li(Ureg::r(12), 20),
+        li(Ureg::r(13), 1),
+        do_lce(40, i32::try_from(outer.len()).unwrap()),
+    ];
+    prog.extend(outer);
+    prog.push(idle());
+    prog
+}
+
+/// Compiled loop code leaves external memory to the block tier: a loop compiled over internal
+/// data is entered again with its index register in external memory. Cycles, state and the cycle
+/// in which the bus handles each event that an access made due are those of the reference.
+// TRLC-LINKS: REQ-SIM-002, REQ-SIM-010
+#[test]
+fn compiled_loop_entered_with_external_data() {
+    let prog = sum_loop_program();
+    let out = [(true, false), (false, false), (false, true)].map(|(slow, jit)| {
+        let mut s = machine(&prog);
+        let mut d = Ddr2X16::default();
+        fill_ext_data(&mut d);
+        s.side.ext = Some(Box::new(d));
+        (s.slow_only, s.jit, s.jit_promote_work) = (slow, jit, 20);
+        let mut bus = EventBus::default();
+        let x = s.run(&mut bus, 200_000, None);
+        assert_eq!(x.reason, sharc::Stop::Idle);
+        if cfg!(feature = "jit") {
+            assert_eq!(s.stats.jit > 0, jit, "{:?}", s.stats);
+        }
+        assert!(bus.handled.len() > 5, "{:?}", bus.handled);
+        (x.cycles, bus.handled, format!("{:?}", s.core))
+    });
+    assert_eq!(out[0], out[1], "blocks");
+    assert_eq!(out[0], out[2], "blocks with the loop JIT");
 }

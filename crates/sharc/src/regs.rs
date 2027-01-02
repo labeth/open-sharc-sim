@@ -253,6 +253,17 @@ pub mod ivt {
         }
     }
 
+    /// The 2146x IVT indices whose bits are set, as a mask over the index (bit `idx`), from
+    /// a value laid out like IRPTL and one laid out like LIRPTL's latch bits ([`latch_bit`]).
+    // TRLC-LINKS: REQ-SIM-002
+    pub const fn index_mask(irptl: u32, lirptl: u32) -> u64 {
+        (irptl & 0x1_FFFF) as u64
+            | (((irptl >> 17) & 0x7) as u64) << 25
+            | (((irptl >> 20) & 0xFFF) as u64) << 30
+            | ((lirptl & 0xFF) as u64) << 17
+            | (((lirptl >> 8) & 0x3) as u64) << 28
+    }
+
     pub const NAMES: [&str; COUNT as usize] = [
         "EMUI", "RSTI", "IICDI", "SOVFI", "TMZHI", "SPERRI", "BKPI", "RSV7", "IRQ2I", "IRQ1I",
         "IRQ0I", "P0I", "P1I", "P2I", "P3I", "P4I", "P5I", "P6I", "P7I", "P8I", "P9I", "P10I",

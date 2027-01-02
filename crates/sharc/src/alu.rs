@@ -140,7 +140,7 @@ pub(crate) fn cacc_push(f: &mut Flags, gt: bool) {
 }
 
 // TRLC-LINKS: REQ-SIM-002
-/// Fixed-point ALU operation on the 32-bit fields `a.x`, `a.y` (PGR 11-2..11-17).
+/// Fixed-point ALU operation on the 32-bit fields `a.x`, `a.y` (PGR 11-3..11-22).
 pub fn fixed(a: AluIn<u32>, f: &mut Flags) -> Out {
     use AluOp::*;
     let ci = (f.astat & A::AC != 0) as u32;
@@ -286,7 +286,8 @@ fn logic_value(op: AluOp, x: u32, y: u32) -> u32 {
 }
 
 // TRLC-LINKS: REQ-SIM-002
-/// MIN, MAX and CLIP (PGR 11-17): |x| < |y| ? x : (x >= 0 ? |y| : -|y|).
+/// MIN, MAX and CLIP (PGR 11-20..11-22): |x| < |y| ? x : (x >= 0 ? |y| : -|y|). The magnitude of
+/// 0x80000000 is taken as 2^31 (docs/open-questions.md, #clip-minimum).
 fn min_max_value(op: AluOp, x: u32, y: u32) -> u32 {
     match op {
         AluOp::Min => (x as i32).min(y as i32) as u32,

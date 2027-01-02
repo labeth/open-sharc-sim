@@ -2,12 +2,16 @@
 //! Differential tests of the fast tiers (predecoded blocks, JIT) against the reference
 //! interpreter (`slow_only`): random programs of random instruction words (filtered to ones that
 //! keep running inside the test's memory windows), counter and arithmetic DO loops, run in random
-//! chunks; the complete core state, cycle count and data memory must agree at every chunk
-//! boundary.
+//! chunks; the complete core state, cycle count and data buffers must agree at every chunk
+//! boundary, and the whole internal and external memory at the end. The `wild` programs also
+//! switch circular buffering off and on (with the length registers left set), step by large
+//! modifiers, run the core timer with its interrupt, access external data and write their own
+//! code.
 mod common;
 
 use common::*;
 use sharc::{NullBus, Sharc, Ureg};
+use sharc_isa::insn::BitOp;
 use sharc_isa::{decode, Addr, Cond, FormId, Insn, Kind, Move, MoveReg, Op, Space};
 
 struct Rng(u64);
@@ -27,6 +31,22 @@ impl Rng {
         T::Error: std::fmt::Debug,
     {
         T::try_from(self.below(n)).expect("below(n) fits the type of n")
+    }
+    /// A random index of `0..n`.
+    fn index(&mut self, n: usize) -> usize {
+        usize::try_from(self.below(n as u64)).expect("below a usize")
+    }
+    /// A random word of `0..n`.
+    fn word(&mut self, n: u32) -> u32 {
+        u32::try_from(self.below(u64::from(n))).expect("below a u32")
+    }
+    /// A random count of `0..n`.
+    fn count(&mut self, n: u16) -> u16 {
+        u16::try_from(self.below(u64::from(n))).expect("below a u16")
+    }
+    /// A random register or condition number of `0..n`.
+    fn number(&mut self, n: u8) -> u8 {
+        u8::try_from(self.below(u64::from(n))).expect("below a u8")
     }
 }
 
@@ -135,7 +155,7 @@ fn dag_load(r: &mut Rng, dst: Ureg) -> Option<Kind> {
     let data = match dst.group() {
         1 => {
             let (b, l) = buffer(dst.index());
-            b + r.pick::<u32>(l as u64)
+            b + r.word(l)
         }
         2 => small_m(r),
         _ => return None,
@@ -145,7 +165,13 @@ fn dag_load(r: &mut Rng, dst: Ureg) -> Option<Kind> {
 
 /// A modifier value: -7..=7.
 fn small_m(r: &mut Rng) -> u32 {
-    (r.pick::<i32>(2 * MAX_M as u64 - 1) - (MAX_M - 1)).cast_unsigned()
+    let max = MAX_M.cast_unsigned() - 1;
+    r.word(2 * max + 1).wrapping_sub(max)
+}
+
+/// A modifier value up to a buffer length either way.
+fn wide_m(r: &mut Rng) -> u32 {
+    (r.pick::<i32>(127) - 63).cast_unsigned()
 }
 
 /// Kinds kept as decoded: plain, NOP, data register loads and moves, small modifies.
@@ -245,6 +271,8 @@ struct Gen<'a> {
     p: Vec<Code>,
     /// Long counter loops (runs of the JIT tests).
     long: bool,
+    /// Also the traffic of `Gen::wild_traffic`.
+    wild: bool,
     jumps: Vec<(usize, usize, Cond, Jk)>,
 }
 
@@ -299,7 +327,129 @@ impl Gen<'_> {
             blen,
             off,
         };
-        TRAFFIC[self.r.pick::<usize>(TRAFFIC.len() as u64)](self, &regs);
+        TRAFFIC[self.r.index(TRAFFIC.len())](self, &regs);
+    }
+
+    /// What leaves the test's windows or changes the machine around the program.
+    fn wild_traffic(&mut self) {
+        match self.r.below(10) {
+            0..=2 => self.timer_traffic(),
+            3 => {
+                let op = [BitOp::Set, BitOp::Clr][self.r.pick::<usize>(2)];
+                self.push(bit(op, Ureg::MODE1, sharc::regs::mode1::CBUFEN));
+            }
+            4 => {
+                let (m, v) = (small(self.r, 16), wide_m(self.r));
+                self.push(li(Ureg::m(m), v));
+            }
+            5 => {
+                let (i, at) = (small(self.r, 8), small(self.r, 64));
+                self.push(li(Ureg::i(i), EXT_DATA + u32::from(at)));
+            }
+            6 => {
+                let (i, m) = (small(self.r, 16), small(self.r, 8));
+                self.push(modify(i, i, (i & 8) | m));
+            }
+            _ => self.code_patch(),
+        }
+    }
+
+    /// A length register left set, longer than the buffer, with circular buffering off: the
+    /// accesses are linear, but MODIFY still wraps (PGR 6-12). Returns the index register and its MODIFY's
+    /// modify register, which steps back.
+    fn stale_length(&mut self) -> (u8, u8) {
+        let i = small(self.r, 16);
+        let l = 0x8000u32 << self.r.pick::<u32>(3);
+        self.push(li(Ureg::l(i), l));
+        // far enough into the RAM for the linear range of a loop; MODIFY wraps after some passes
+        let at = buffer(i).0 + 0x2000;
+        let ahead = self.r.pick::<u32>(100);
+        self.push(li(Ureg::b(i), at));
+        self.push(li(Ureg::i(i), at + ahead));
+        self.push(bit(BitOp::Clr, Ureg::MODE1, sharc::regs::mode1::CBUFEN));
+        let (n, back) = ((i & 8) | small(self.r, 8), 1 + self.r.pick::<i32>(7));
+        self.push(li(Ureg::m(n), (-back).cast_unsigned()));
+        (i, n)
+    }
+
+    /// A load or store through `i` with post-modify, and a MODIFY of `i` by `n`.
+    fn walk(&mut self, (i, n): (u8, u8)) {
+        let dag = i & 8;
+        let (k, m) = (small(self.r, 16), dag | small(self.r, 8));
+        let x = xfer(dag != 0, self.r.below(3) != 0);
+        self.push(mem3((T, Op::None), x, (Ureg::r(k), post(i, m))));
+        self.push(modify(i, i, n));
+    }
+
+    /// The core timer: its registers written while it runs, switched on and off, and read.
+    fn timer_traffic(&mut self) {
+        let v = self.r.pick::<u32>(200);
+        let timen = sharc::regs::mode2::TIMEN;
+        let k = small(self.r, 16);
+        let w = match self.r.below(8) {
+            0..=2 => li(Ureg::TCOUNT, v),
+            3 => li(Ureg::TPERIOD, timer_period(self.r)),
+            4 | 5 => bit(BitOp::Set, Ureg::MODE2, timen),
+            6 => bit(BitOp::Clr, Ureg::MODE2, timen),
+            _ => mov(Ureg::r(k), Ureg::TCOUNT),
+        };
+        self.push(w);
+    }
+
+    /// Code that writes code: a store of a random register, or of a chosen value in an M
+    /// register, over the immediate of one of two loads that follow or precede the store.
+    fn code_patch(&mut self) {
+        let before = self.r.below(3) == 0;
+        if before {
+            self.patch_targets();
+        }
+        let to = |g: &Self, ahead: usize| {
+            if before {
+                g.p.len() - 2
+            } else {
+                g.p.len() + ahead
+            }
+        };
+        if self.r.below(2) == 0 {
+            let k = small(self.r, 16);
+            let gap = self.r.pick::<usize>(4);
+            self.patch_store(Ureg::r(k), to(self, 1 + gap));
+            self.push_gap(gap);
+        } else {
+            let m = small(self.r, 16);
+            let v = self.r.pick::<u32>(1 << 32);
+            let gap = self.r.pick::<usize>(4);
+            let t = to(self, 3 + gap);
+            self.push(li(Ureg::m(m), v));
+            self.patch_store(Ureg::m(m), t);
+            let back = small_m(self.r);
+            self.push(li(Ureg::m(m), back));
+            self.push_gap(gap);
+        }
+        if !before {
+            self.patch_targets();
+        }
+    }
+
+    fn push_gap(&mut self, n: usize) {
+        for _ in 0..n {
+            self.push_random();
+        }
+    }
+
+    /// Two data register loads: the immediate of one of them is an aligned 32-bit word.
+    fn patch_targets(&mut self) {
+        for _ in 0..2 {
+            let (k, v) = (small(self.r, 16), self.r.pick::<u32>(1 << 32));
+            self.push(li(Ureg::r(k), v));
+        }
+    }
+
+    /// The store of `u` over the immediate of the load `p[to]` or `p[to + 1]`.
+    fn patch_store(&mut self, u: Ureg, to: usize) {
+        self.jumps
+            .push((self.p.len(), to, Cond::TRUE, Jk::Patch(u)));
+        self.p.push(placeholder());
     }
 
     /// A pointer stored, then loaded back through a post-modified index register; sometimes
@@ -315,7 +465,7 @@ impl Gen<'_> {
     /// holds an address of I6's buffer.
     fn frame_return(&mut self, g: &Regs) {
         let (b, l) = buffer(6);
-        let to = b + self.r.pick::<u32>(l as u64);
+        let to = b + self.r.word(l);
         self.push(li(Ureg::r(g.k), to));
         self.push(pre_imm(DM_WRITE, Ureg::r(g.k), (6, 0)));
         self.push(rframe());
@@ -430,9 +580,9 @@ impl Gen<'_> {
     /// A counter loop; bodies of 1, 2 and 3+ instructions take different paths (PGR 4-60).
     fn counter_loop(&mut self, depth: u32) {
         let n = if self.long {
-            2 + self.r.pick::<u16>(300)
+            2 + self.r.count(300)
         } else {
-            1 + self.r.pick::<u16>(6)
+            1 + self.r.count(6)
         };
         let at = self.p.len();
         self.p.push(placeholder());
@@ -457,7 +607,7 @@ impl Gen<'_> {
             Cond(16),
             Cond(17),
         ];
-        let c = conds[self.r.pick::<usize>(conds.len() as u64)];
+        let c = conds[self.r.index(conds.len())];
         let at = self.p.len();
         self.p.push(placeholder());
         for _ in 0..1 + self.r.below(5) {
@@ -476,6 +626,9 @@ impl Gen<'_> {
             if self.r.below(5) == 0 {
                 self.dag_traffic();
             }
+            if self.wild && self.r.below(6) == 0 {
+                self.wild_traffic();
+            }
             self.push_random();
         }
     }
@@ -486,9 +639,9 @@ impl Gen<'_> {
     fn forward_jump(&mut self) {
         let (c, rel, kind) = jump_kind(self.r);
         let skip = match kind {
-            Jk::Plain => 1 + self.r.pick::<usize>(4),
+            Jk::Plain => 1 + self.r.index(4),
             // the target index counts the I/M loads before an indirect jump
-            _ => 3 + self.r.pick::<usize>(3),
+            _ => 3 + self.r.index(3),
         };
         let to = self.p.len() + skip;
         let to = match kind {
@@ -538,14 +691,24 @@ impl Gen<'_> {
             for _ in 0..self.r.below(3) {
                 self.push_random();
             }
+            if self.wild {
+                self.wild_traffic();
+            }
+            let stale = (self.wild && self.r.below(3) == 0).then(|| self.stale_length());
             let at = self.p.len();
             self.p.push(placeholder());
+            if let Some(w) = stale {
+                self.walk(w);
+            }
             for _ in 0..1 + self.r.below(12) {
                 let c = random_insn_k(self.r, true);
                 self.p.push(c);
+                if self.wild && self.r.below(12) == 0 {
+                    self.wild_traffic();
+                }
             }
             let rel = off(&self.p, at, self.p.len() - 1);
-            self.p[at] = code(do_lce(2 + self.r.pick::<u16>(400), rel));
+            self.p[at] = code(do_lce(2 + self.r.count(400), rel));
         }
     }
 }
@@ -555,14 +718,14 @@ fn jump_kind(r: &mut Rng) -> (Cond, bool, Jk) {
     let c = if r.below(3) == 0 {
         Cond::TRUE
     } else {
-        Cond(r.pick::<u8>(32))
+        Cond(r.number(32))
     };
     let rel = r.below(2) == 0;
     let kind = match r.below(4) {
         0 => Jk::Plain,
         1 => Jk::Db,
         2 => Jk::Cjump,
-        _ => Jk::Indirect(8 + r.pick::<u8>(8), 8 + r.pick::<u8>(8)),
+        _ => Jk::Indirect(8 + r.number(8), 8 + r.number(8)),
     };
     // CJUMP is unconditional here
     let c = if kind == Jk::Cjump { Cond::TRUE } else { c };
@@ -583,6 +746,8 @@ enum Jk {
     LoadI(u8),
     /// PC-relative form of the inner kind.
     Rel(Box<Jk>),
+    /// Not a jump: the store of a register over the immediate of the target instruction.
+    Patch(Ureg),
 }
 
 /// Address of `p[k]` when `p` is placed at `place`.
@@ -593,6 +758,14 @@ fn addr_of(p: &[Code], place: u32, k: usize) -> u32 {
 /// Encode the pending `jumps` of `prog` placed at `place`.
 fn resolve_jumps(prog: &mut [Code], place: u32, jumps: Vec<(usize, usize, Cond, Jk)>) {
     for (at, to, c, k) in jumps {
+        if let Jk::Patch(u) = k {
+            let next = addr_of(prog, place, to + 1);
+            let a = immediate_word(addr_of(prog, place, to))
+                .or_else(|| immediate_word(next))
+                .expect("one of two loads in a row has an aligned immediate");
+            prog[at].0 = abs_move(DM_WRITE, u, a);
+            continue;
+        }
         let to = to.min(prog.len() - 1);
         let from_to = (addr_of(prog, place, at), addr_of(prog, place, to));
         let w = jump_word(c, k, from_to);
@@ -649,7 +822,7 @@ fn jump_word(c: Cond, k: Jk, (a, t): (u32, u32)) -> u64 {
             insn(FormId::T9a, (c, Op::None), (none, branch(true, target)))
         }
         Jk::LoadI(i) => li(Ureg::i(i), t),
-        Jk::Rel(_) => unreachable!(),
+        Jk::Rel(_) | Jk::Patch(_) => unreachable!(),
     }
 }
 
@@ -660,6 +833,21 @@ const PLACES: [u32; 4] = [CODE, 0x12_4000, 0x20_0000, 0xA0_0000];
 fn is_visa(base: u32) -> bool {
     (0x10_0000..0x20_0000).contains(&base) || base >= 0x60_0000
 }
+
+/// The 32-bit data address of the immediate of the type 17 load at `a`, if it is one aligned
+/// word: the low two of the three 16-bit units of an ISA word, the last two parcels in VISA.
+fn immediate_word(a: u32) -> Option<u32> {
+    let unit = if is_visa(a) { a + 1 } else { 3 * a };
+    let word = match a {
+        0x8_0000..0x10_0000 => 0x8_0000 + (3 * (a - 0x8_0000)) / 2,
+        0x10_0000..0x20_0000 => 0x8_0000 + (unit - 0x10_0000) / 2,
+        _ => unit / 2,
+    };
+    unit.is_multiple_of(2).then_some(word)
+}
+
+/// External data the wild programs point index registers at.
+const EXT_DATA: u32 = 0x48_0000;
 
 /// Write `prog` at `base` (internal or external, ISA or VISA).
 fn load(s: &mut Sharc, base: u32, prog: &[Code]) {
@@ -744,7 +932,7 @@ impl sharc::SharcBus for TimingBus {
 }
 
 /// A core with `prog` at `place`, random DAG registers, data registers, data and modes.
-fn setup(r: &mut Rng, prog: &[Code], place: u32) -> Sharc {
+fn setup(r: &mut Rng, prog: &[Code], (place, wild): (u32, bool)) -> Sharc {
     let mut s = machine(&[]);
     s.side.ext = Some(Box::new(sharc::ddr2::Ddr2X16::default()));
     load(&mut s, place, prog);
@@ -753,7 +941,46 @@ fn setup(r: &mut Rng, prog: &[Code], place: u32) -> Sharc {
     random_dregs(r, &mut s);
     random_data(r, &mut s);
     random_modes(r, &mut s);
+    if wild {
+        wild_modes(r, &mut s);
+    }
     s
+}
+
+/// Cycles of the core timer: a few dozen, or so many that only a new TCOUNT brings an interrupt
+/// soon.
+fn timer_period(r: &mut Rng) -> u32 {
+    20 + if r.below(2) == 0 {
+        r.pick::<u32>(200)
+    } else {
+        r.pick::<u32>(50_000)
+    }
+}
+
+/// Circular buffering off sometimes, and the timer interrupts taken sometimes: their service
+/// routine counts in R9 of the interrupted program.
+fn wild_modes(r: &mut Rng, s: &mut Sharc) {
+    use sharc::regs::{ivt, mode1 as M1};
+    if r.below(2) == 0 {
+        s.core.mode1 &= !M1::CBUFEN;
+        s.core.applied_mode1 &= !M1::CBUFEN;
+    }
+    let count = comp(alu(sharc_isa::compute::AluOp::Add, [9, 9, 8]));
+    let isr = [count, rti(false), nop(), nop()];
+    for v in [ivt::TMZHI, ivt::TMZLI] {
+        s.load_pm48(0x8_C000 + 4 * u32::from(v), &isr).unwrap();
+    }
+    s.core.tperiod = timer_period(r);
+    s.core.tcount = timer_period(r);
+    if r.below(3) != 0 {
+        s.core.mode2 |= sharc::regs::mode2::TIMEN;
+    }
+    if r.below(3) != 0 {
+        s.core.mode1 |= M1::IRPTEN;
+        s.core.applied_mode1 |= M1::IRPTEN;
+        // TMZHI or TMZLI (IRPTL bits 4 and 22, PGR A-15)
+        s.core.imask |= [1 << 4, 1 << 22][r.pick::<usize>(2)];
+    }
 }
 
 /// Each DAG register on its buffer; some linear buffers (L = 0): the accesses walk away from
@@ -764,7 +991,7 @@ fn random_dags(r: &mut Rng, s: &mut Sharc) {
         let d = &mut s.core.dag;
         d.b[k as usize] = b;
         d.l[k as usize] = if r.below(4) == 0 { 0 } else { l };
-        d.i[k as usize] = b + r.pick::<u32>(l as u64);
+        d.i[k as usize] = b + r.word(l);
         d.m[k as usize] = small_m(r);
     }
 }
@@ -813,7 +1040,7 @@ fn random_modes(r: &mut Rng, s: &mut Sharc) {
         sharc::regs::mode2::CAFRZ,
         sharc::regs::mode2::EXTCADIS,
     ];
-    if let Some(&b) = m2.get(r.pick::<usize>(6)) {
+    if let Some(&b) = m2.get(r.index(6)) {
         s.core.mode2 |= b;
     }
 }
@@ -828,6 +1055,25 @@ fn data(s: &Sharc) -> Vec<u32> {
     v
 }
 
+/// Internal memory and the written external windows (code and data) are the same.
+fn assert_same_memory(t: &mut Pair, ctx: &str) {
+    for b in 0..4 {
+        for k in 0..0x4_0000 {
+            let (x, y) = (t.a.side.mem.short(b, k), t.b.side.mem.short(b, k));
+            assert!(x == y, "block {b} short {k:#x}: {x:#x} {y:#x} {ctx}");
+        }
+    }
+    for base in [0x30_0000, 0x50_0000, EXT_DATA - 0x4000] {
+        for a in base..base + 0x8000 {
+            let [x, y] = [&mut t.a, &mut t.b].map(|s| {
+                let e = s.side.ext.as_mut().unwrap();
+                e.read(a, sharc::Width::W32)
+            });
+            assert!(x == y, "external {a:#x}: {x:x?} {y:x?} {ctx}");
+        }
+    }
+}
+
 /// The reference interpreter (`a`) and the fast tiers (`b`), each with its own bus.
 #[derive(Clone)]
 struct Pair {
@@ -837,10 +1083,18 @@ struct Pair {
     busb: TimingBus,
 }
 
+/// The kind of a sweep: the JIT on, DSP loops only, wild programs.
+#[derive(Clone, Copy, Default)]
+struct Sweep {
+    jit: bool,
+    dsp: bool,
+    wild: bool,
+}
+
 /// What a comparison reports on a difference: the seed, the program and the tier settings.
 struct Case {
     seed: u64,
-    jit: bool,
+    k: Sweep,
     prog: Vec<Code>,
     /// DIFF_VERBOSE: print the program, each chunk's start and a replay of a difference.
     verbose: bool,
@@ -848,15 +1102,16 @@ struct Case {
 
 /// A random program placed at `place` (sets the code space): DSP loops, or segments with long
 /// counter loops for the JIT.
-fn program(r: &mut Rng, place: u32, (jit, dsp): (bool, bool)) -> Vec<Code> {
+fn program(r: &mut Rng, place: u32, k: Sweep) -> Vec<Code> {
     VISA.with(|v| v.set(is_visa(place)));
     let mut g = Gen {
         r,
         p: Vec::new(),
-        long: jit,
+        long: k.jit,
+        wild: k.wild,
         jumps: Vec::new(),
     };
-    if dsp {
+    if k.dsp {
         g.dsp_loops();
     } else {
         for _ in 0..1 + g.r.below(8) {
@@ -872,20 +1127,19 @@ fn program(r: &mut Rng, place: u32, (jit, dsp): (bool, bool)) -> Vec<Code> {
 /// The program set up on both tiers, with breakpoints at random instruction addresses
 /// sometimes (the fast tiers stop at them too).
 fn pair(r: &mut Rng, place: u32, case: &Case) -> Pair {
-    let mut a = setup(r, &case.prog, place);
+    let mut a = setup(r, &case.prog, (place, case.k.wild));
     if r.below(3) == 0 {
         let addrs: Vec<u32> = (0..case.prog.len())
             .map(|k| addr_of(&case.prog, place, k))
             .collect();
         for _ in 0..1 + r.below(3) {
-            a.breakpoints
-                .insert(addrs[r.pick::<usize>(addrs.len() as u64)]);
+            a.breakpoints.insert(addrs[r.index(addrs.len())]);
         }
     }
     let mut b = a.clone();
     a.slow_only = true;
     b.slow_only = false;
-    b.jit = case.jit;
+    b.jit = case.k.jit;
     b.jit_promote_work = 0;
     Pair {
         a,
@@ -895,14 +1149,15 @@ fn pair(r: &mut Rng, place: u32, case: &Case) -> Pair {
     }
 }
 
-/// Run a random program for `seed` on both tiers in 60 random chunks, comparing after each.
-fn compare_k(seed: u64, jit: bool, dsp: bool) -> sharc::exec::TierStats {
+/// Run a random program for `seed` on both tiers in 60 random chunks, comparing after each;
+/// the fast tiers' statistics, and whether the program still runs at the end.
+fn compare_k(seed: u64, k: Sweep) -> (sharc::exec::TierStats, bool) {
     let mut r = Rng(seed | 1);
     let place = PLACES[(seed >> 7) as usize % 4];
-    let prog = program(&mut r, place, (jit, dsp));
+    let prog = program(&mut r, place, k);
     let case = Case {
         seed,
-        jit,
+        k,
         prog,
         verbose: std::env::var_os("DIFF_VERBOSE").is_some(),
     };
@@ -910,15 +1165,15 @@ fn compare_k(seed: u64, jit: bool, dsp: bool) -> sharc::exec::TierStats {
     if case.verbose {
         list_program(&case.prog, place);
     }
-    for step in 0..60 {
-        run_chunk(&mut r, &mut t, (&case, step));
-    }
+    // a wild program may end in a memory fault or in an undefined instruction
+    let running = (0..60).all(|step| run_chunk(&mut r, &mut t, (&case, step)));
+    assert_same_memory(&mut t, &format!("seed {seed:#x}"));
     VISA.with(|v| v.set(false));
-    t.b.stats
+    (t.b.stats, running)
 }
 
-/// One chunk of random length on both tiers, then the comparison.
-fn run_chunk(r: &mut Rng, t: &mut Pair, (case, step): (&Case, usize)) {
+/// One chunk of random length on both tiers, then the comparison; false when the program ended.
+fn run_chunk(r: &mut Rng, t: &mut Pair, (case, step): (&Case, usize)) -> bool {
     let verbose = case.verbose;
     if verbose {
         print_state(t, step);
@@ -940,7 +1195,7 @@ fn run_chunk(r: &mut Rng, t: &mut Pair, (case, step): (&Case, usize)) {
             "replay of step {step} one run(1) at a time; live b before {st0:?} after {:?}",
             t.b.stats
         );
-        replay(t0, case.jit);
+        replay(t0, case.k.jit);
     }
     let ctx = format!("seed {:#x} step {step} pc {:#x}", case.seed, t.a.core.pc);
     assert_same_bus(t, &ctx);
@@ -955,6 +1210,7 @@ fn run_chunk(r: &mut Rng, t: &mut Pair, (case, step): (&Case, usize)) {
         "{ctx}"
     );
     assert_same_state(t, &ctx, &case.prog);
+    !matches!(xa.reason, sharc::Stop::Halt(_))
 }
 
 /// Both tiers made the same external-memory wait calls and processed the same bus events.
@@ -1045,13 +1301,9 @@ fn replay_one(t0: &mut Pair) {
     );
 }
 
-fn sweep(base: u64, jit: bool) {
-    sweep_k(base, jit, false)
-}
-
 /// Compare DIFF_SEEDS (300) random programs (DIFF_SEED: just that one); the fast tiers must
 /// have carried a good part of the work.
-fn sweep_k(base: u64, jit: bool, dsp: bool) {
+fn sweep(base: u64, k: Sweep) {
     let n = std::env::var("DIFF_SEEDS")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -1060,18 +1312,20 @@ fn sweep_k(base: u64, jit: bool, dsp: bool) {
         .ok()
         .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
     {
-        compare_k(one, jit, dsp);
+        compare_k(one, k);
         return;
     }
     let mut t = sharc::exec::TierStats::default();
+    let mut running = 0;
     for seed in 0..n {
-        let s = compare_k(base.wrapping_mul(seed + 1), jit, dsp);
+        let (s, runs) = compare_k(base.wrapping_mul(seed + 1), k);
+        running += u64::from(runs);
         t.block += s.block;
         t.jit += s.jit;
         t.general += s.general;
     }
-    eprintln!("tiers: {t:?}");
-    assert_tiers_worked(&t, jit);
+    eprintln!("tiers: {t:?}, {running} of {n} programs still running");
+    assert_tiers_worked(&t, k.jit);
 }
 
 /// The fast tiers carried a good part of the work; without the `jit` feature the JIT tier runs
@@ -1086,22 +1340,142 @@ fn assert_tiers_worked(t: &sharc::exec::TierStats, jit: bool) {
 // TRLC-LINKS: REQ-SIM-002, REQ-SIM-090
 #[test]
 fn blocks_match_interpreter_on_random_programs() {
-    sweep(0x9E37_79B9_7F4A_7C15, false);
+    sweep(0x9E37_79B9_7F4A_7C15, Sweep::default());
 }
 
 // TRLC-LINKS: REQ-SIM-002, REQ-SIM-090
 #[test]
 fn jit_matches_interpreter_on_random_programs() {
-    sweep(0xD1B5_4A32_D192_ED03, true);
+    let k = Sweep {
+        jit: true,
+        ..Sweep::default()
+    };
+    sweep(0xD1B5_4A32_D192_ED03, k);
 }
 
 // TRLC-LINKS: REQ-SIM-002, REQ-SIM-090
 #[test]
 fn jit_matches_interpreter_on_random_dsp_loops() {
-    sweep_k(0xA076_1D64_78BD_642F, true, true);
+    let k = Sweep {
+        jit: true,
+        dsp: true,
+        wild: false,
+    };
+    sweep(0xA076_1D64_78BD_642F, k);
 }
 
-/// Code written while it is cached: the block is revalidated (or rebuilt) after the write.
+// TRLC-LINKS: REQ-SIM-002, REQ-SIM-090
+#[test]
+fn blocks_match_interpreter_on_wild_programs() {
+    let k = Sweep {
+        wild: true,
+        ..Sweep::default()
+    };
+    sweep(0xE703_7ED1_A0B4_28DB, k);
+}
+
+// TRLC-LINKS: REQ-SIM-002, REQ-SIM-090
+#[test]
+fn jit_matches_interpreter_on_wild_programs() {
+    let k = Sweep {
+        jit: true,
+        dsp: false,
+        wild: true,
+    };
+    sweep(0x8EBC_6AF0_9C88_C6E3, k);
+}
+
+// TRLC-LINKS: REQ-SIM-002, REQ-SIM-090
+#[test]
+fn jit_matches_interpreter_on_wild_dsp_loops() {
+    let k = Sweep {
+        jit: true,
+        dsp: true,
+        wild: true,
+    };
+    sweep(0x5899_65CC_7537_4CC3, k);
+}
+
+/// Run `prog` on the interpreter and on the fast tiers with the JIT, both set up by `set`; the
+/// core state and the memory agree. The fast tiers' core.
+fn tiers_agree(prog: &[u64], set: impl Fn(&mut Sharc)) -> Sharc {
+    let mut a = machine(prog);
+    a.side.ext = Some(Box::new(sharc::ddr2::Ddr2X16::default()));
+    set(&mut a);
+    let mut b = a.clone();
+    a.slow_only = true;
+    b.slow_only = false;
+    b.jit = true;
+    b.jit_promote_work = 0;
+    let mut t = Pair {
+        a,
+        b,
+        busa: TimingBus::default(),
+        busb: TimingBus::default(),
+    };
+    let xa = t.a.run(&mut t.busa, 20_000, None);
+    let xb = t.b.run(&mut t.busb, 20_000, None);
+    assert_eq!(xa, xb);
+    assert_same_state(&t, "", &[]);
+    assert_same_memory(&mut t, "");
+    t.b
+}
+
+/// MODIFY wraps in the buffer of Bi and Li also with circular buffering off (PGR 6-12): a loop
+/// whose accesses are linear leaves the range that they alone can reach.
+// TRLC-LINKS: REQ-SIM-002, REQ-SIM-090
+#[test]
+fn modify_wraps_in_a_loop_without_circular_buffering() {
+    let prog = [
+        do_lce(200, 2),
+        mem3((T, Op::None), DM_WRITE, (Ureg::r(1), post(1, 1))),
+        modify(1, 1, 2),
+        idle(),
+    ];
+    let base = 0xB_4000;
+    let s = tiers_agree(&prog, |s| {
+        s.core.mode1 &= !sharc::regs::mode1::CBUFEN;
+        s.core.applied_mode1 = s.core.mode1;
+        for (u, v) in [
+            (Ureg::r(1), 0x1234_5678),
+            (Ureg::b(1), base),
+            (Ureg::i(1), base + 10),
+            (Ureg::l(1), 0x1_0000),
+            (Ureg::m(1), 0),
+            (Ureg::m(2), 0u32.wrapping_sub(1)),
+        ] {
+            s.set_reg(u, v);
+        }
+    });
+    assert!(s.core.idle);
+    assert_eq!(s.reg(Ureg::i(1)), base + 0x1_0000 + 10 - 200);
+}
+
+/// TCOUNT written while the timer runs: the interrupt comes after the new count, in the middle
+/// of a loop that the fast tiers would run for much longer (PGR 5-2).
+// TRLC-LINKS: REQ-SIM-002, REQ-SIM-010, REQ-SIM-090
+#[test]
+fn timer_count_written_while_it_runs() {
+    use sharc::regs::{ivt, mode1 as M1, mode2 as M2};
+    let add = |n| comp(alu(sharc_isa::compute::AluOp::Add, [n, n, 8]));
+    let prog = [li(Ureg::TCOUNT, 50), do_lce(2000, 1), add(1), idle()];
+    let s = tiers_agree(&prog, |s| {
+        // the service routine keeps the pass it interrupted
+        let isr = [mov(Ureg::r(9), Ureg::r(1)), rti(false), nop(), nop()];
+        s.load_pm48(0x8_C000 + 4 * u32::from(ivt::TMZHI), &isr)
+            .unwrap();
+        s.set_reg(Ureg::r(8), 1);
+        s.core.tperiod = 100_000;
+        s.core.tcount = 100_000;
+        s.core.mode2 |= M2::TIMEN;
+        s.core.mode1 |= M1::IRPTEN;
+        s.core.applied_mode1 |= M1::IRPTEN;
+        s.core.imask |= 1 << ivt::TMZHI;
+    });
+    assert_eq!(s.reg(Ureg::r(1)), 2000);
+    assert!((30..60).contains(&s.reg(Ureg::r(9))));
+}
+
 /// A C call and return in a loop: the return address stored in a delay slot of CJUMP, the clock
 /// read in the function, a conditional register move, and RFRAME in the last delay slot of the
 /// return. All of it runs in blocks.
@@ -1127,21 +1501,16 @@ fn c_calls_run_in_blocks() {
         nop(),
         rframe(),
     ];
-    let mut a = machine(&prog);
-    for (u, v) in [
-        (Ureg::i(6), 0xB_2100),
-        (Ureg::i(7), 0xB_2100),
-        (Ureg::m(7), 0u32.wrapping_sub(1)),
-        (Ureg::m(14), 1),
-    ] {
-        a.set_reg(u, v);
-    }
-    let mut s = a.clone();
-    a.slow_only = true;
-    let xa = a.run(&mut NullBus, 20_000, None);
-    let xs = s.run(&mut NullBus, 20_000, None);
-    assert_eq!(xa, xs);
-    assert_eq!(sharc::exec::full_hash(&a), sharc::exec::full_hash(&s));
+    let s = tiers_agree(&prog, |s| {
+        for (u, v) in [
+            (Ureg::i(6), 0xB_2100),
+            (Ureg::i(7), 0xB_2100),
+            (Ureg::m(7), 0u32.wrapping_sub(1)),
+            (Ureg::m(14), 1),
+        ] {
+            s.set_reg(u, v);
+        }
+    });
     assert!(s.core.idle);
     assert_eq!(s.reg(Ureg::i(7)), 0xB_2100);
     assert!(s.reg(Ureg::r(0)) > 1000);
@@ -1149,6 +1518,53 @@ fn c_calls_run_in_blocks() {
     assert!(t.general + t.step < 20, "{t:?}");
 }
 
+/// A store over an instruction of the running block in external memory: the new instruction is
+/// executed, as from internal memory.
+// TRLC-LINKS: REQ-SIM-002, REQ-SIM-090
+#[test]
+fn external_code_patched_in_its_own_block() {
+    let place = 0x20_0000;
+    let immediate = immediate_word(place + 1)
+        .or_else(|| immediate_word(place + 2))
+        .unwrap();
+    let prog = [
+        abs_move(DM_WRITE, Ureg::r(1), immediate),
+        li(Ureg::r(2), 0x1111_1111),
+        li(Ureg::r(3), 0x1111_1111),
+        idle(),
+    ];
+    let s = tiers_agree(&[nop()], |s| {
+        for (a, &w) in (place..).zip(&prog) {
+            store_code(s, (true, false), (a, w, 1));
+        }
+        s.set_reg(Ureg::r(1), 0x2222_2222);
+        s.core.pc = place;
+    });
+    let sum = s.reg(Ureg::r(2)).wrapping_add(s.reg(Ureg::r(3)));
+    assert_eq!(sum, 0x3333_3333);
+}
+
+/// The DO before an unchanged body rewritten from an endless to a counted loop: the compiled
+/// body of the first does not count, so it does not serve the second.
+// TRLC-LINKS: REQ-SIM-002, REQ-SIM-090
+#[test]
+fn endless_loop_made_a_counted_one() {
+    let add = comp(alu(sharc_isa::compute::AluOp::Add, [1, 1, 8]));
+    let endless = [do_until(Cond::TRUE, 2), add, add, idle()];
+    let counted = [do_lce(100, 2), add, add, idle()];
+    let mut s = machine(&endless);
+    s.jit = true;
+    s.jit_promote_work = 0;
+    s.run(&mut NullBus, 1000, None);
+    s.load_pm48(CODE, &counted).unwrap();
+    s.core.clone_from(&machine(&counted).core);
+    s.set_reg(Ureg::r(8), 1);
+    let x = s.run(&mut NullBus, 10_000, None);
+    assert_eq!(x.reason, sharc::Stop::Idle);
+    assert_eq!(s.reg(Ureg::r(1)), 200);
+}
+
+/// Code written while it is cached: the block is revalidated (or rebuilt) after the write.
 // TRLC-LINKS: REQ-SIM-002, REQ-SIM-090
 #[test]
 fn code_writes_invalidate_blocks() {
@@ -1282,7 +1698,7 @@ fn memory_poll_loops_fast_forward_exactly() {
     }
     for (dag, counting) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut prog = vec![li(Ureg::i(0), DATA), li(Ureg::m(0), 0)];
-        let top = code_end(&prog);
+        let top = after(&prog);
         prog.push(if dag {
             mem3((T, Op::None), DM_READ, (Ureg::r(0), post(0, 0)))
         } else {
@@ -1355,7 +1771,7 @@ fn delay_loops_fast_forward_exactly() {
         (0x7FFF_FFF0, 0x1000_0000),
     ] {
         let mut prog = vec![li(Ureg::r(0), n), li(Ureg::r(1), d), nop()];
-        let top = code_end(&prog);
+        let top = after(&prog);
         prog.push(comp(alu(AluOp::Sub, [0, 0, 1])));
         prog.push(jump(Cond(18), JUMP, top)); // IF GT
         prog.push(idle());

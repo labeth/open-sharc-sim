@@ -752,6 +752,35 @@ impl Core {
         if self.irptl == 0 && self.lirptl & 0x3FF == 0 {
             return None;
         }
+        if !self.chip.is_plus() {
+            return self.recognize_2146x();
+        }
+        self.recognize_in_order()
+    }
+
+    // TRLC-LINKS: REQ-SIM-002
+    /// [`Core::recognize`] for the 2146x IVT, where the priority rank is the IVT index: the
+    /// same search over the latched interrupts only, from bit masks (this runs before every
+    /// instruction while an interrupt is latched but not taken).
+    fn recognize_2146x(&self) -> Option<u8> {
+        // the 2146x position 7 is reserved (PGR table B-1)
+        let mut latched = ivt::index_mask(self.irptl, self.lirptl) & !(1 << 7);
+        let in_service = ivt::index_mask(self.imaskp, self.lirptl >> 20);
+        let in_isr = (in_service != 0).then(|| in_service.trailing_zeros() as usize);
+        while latched != 0 {
+            let i = latched.trailing_zeros() as u8;
+            latched &= latched - 1;
+            let ok = self.boot || (self.enabled(i) && self.nesting_allows(i as usize, i, in_isr));
+            if ok {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    // TRLC-LINKS: REQ-SIM-002
+    /// [`Core::recognize`] by walking the priority order (any IVT).
+    fn recognize_in_order(&self) -> Option<u8> {
         let order = self.priority_order();
         let in_isr = order
             .iter()
@@ -1290,6 +1319,7 @@ pub struct RegW {
 }
 
 /// Memory access result for the core.
+#[derive(Debug)]
 pub enum MemErr {
     /// Unmapped/ROM/reserved internal address.
     Fault(mem::Fault),
@@ -1508,6 +1538,129 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // TRLC-LINKS: REQ-SIM-002
+    /// The mode bits that the interrupt recognition reads: none, each alone, both.
+    const RECOGNIZE_MODES: [u32; 4] = [0, M1::IRPTEN, M1::NESTM, M1::IRPTEN | M1::NESTM];
+
+    // TRLC-LINKS: REQ-SIM-002
+    /// The register limits of the recognition: every combination of the latch, mask and
+    /// in-service registers with no bit and with all bits set, in every mode.
+    fn recognize_register_limits() -> impl Iterator<Item = Core> {
+        (0..128usize).map(|k| {
+            let limit = |bit: usize| if k >> bit & 1 != 0 { u32::MAX } else { 0 };
+            Core {
+                irptl: limit(0),
+                lirptl: limit(1),
+                imask: limit(2),
+                imaskp: limit(3),
+                boot: k >> 4 & 1 != 0,
+                mode1: RECOGNIZE_MODES[k >> 5],
+                ..Core::default()
+            }
+        })
+    }
+
+    // TRLC-LINKS: REQ-SIM-002
+    /// Each latch bit alone, unmasked, with no interrupt and with every interrupt in service.
+    fn recognize_single_latches() -> impl Iterator<Item = Core> {
+        (0..256u32).map(|k| {
+            let bit = 1 << (k & 31);
+            let lirptl = k & 32 != 0;
+            Core {
+                irptl: if lirptl { 0 } else { bit },
+                lirptl: if lirptl { bit } else { 0 } | 0x3FF << 10,
+                imask: u32::MAX,
+                imaskp: if k & 64 != 0 { u32::MAX } else { 0 },
+                mode1: RECOGNIZE_MODES[if k & 128 != 0 { 3 } else { 1 }],
+                ..Core::default()
+            }
+        })
+    }
+
+    // TRLC-LINKS: REQ-SIM-002
+    /// A delayed write of each register with an effect latency, on both sides of the latency's
+    /// limit, from no bit and from all bits set to the opposite, in every mode.
+    fn recognize_latency_limits() -> impl Iterator<Item = Core> {
+        (0..48usize).map(|k| {
+            let old = if k & 1 != 0 { u32::MAX } else { 0 };
+            let reg = [Ureg::IMASK, Ureg::MODE1, Ureg::LIRPTL][k / 16];
+            let mut c = Core {
+                irptl: u32::MAX,
+                lirptl: !old,
+                imask: !old,
+                mode1: RECOGNIZE_MODES[k >> 2 & 3],
+                insns: 100,
+                ..Core::default()
+            };
+            let at = 99 + (k as u64 >> 1 & 1);
+            c.latent.push(Latent { reg, old, at });
+            c
+        })
+    }
+
+    // TRLC-LINKS: REQ-SIM-002
+    /// A random state with few bits set, as in a running program.
+    fn recognize_random_state(next: &mut impl FnMut() -> u64) -> Core {
+        let mut c = Core::default();
+        let mut sparse = |n: u32| (next() & next() & next()) as u32 & n;
+        c.irptl = sparse(u32::MAX);
+        c.lirptl = sparse(u32::MAX);
+        c.imask = sparse(u32::MAX) | sparse(u32::MAX);
+        c.imaskp = sparse(u32::MAX);
+        c.mode1 = sparse(M1::IRPTEN | M1::NESTM) | (next() as u32 & M1::IRPTEN);
+        c.boot = next().is_multiple_of(16);
+        c.insns = 100;
+        if next().is_multiple_of(4) {
+            let reg = [Ureg::IMASK, Ureg::MODE1, Ureg::LIRPTL][(next() % 3) as usize];
+            c.latent.push(Latent {
+                reg,
+                old: next() as u32,
+                at: 99 + next() % 2,
+            });
+        }
+        c
+    }
+
+    // TRLC-LINKS: REQ-SIM-002
+    /// Check the mask search against the walk of the priority order; whether one was taken.
+    fn check_recognize(c: &Core) -> bool {
+        let r = c.recognize();
+        assert_eq!(r, c.recognize_in_order(), "{:?}", (c.irptl, c.lirptl));
+        r.is_some()
+    }
+
+    // TRLC-LINKS: REQ-SIM-002
+    /// The 2146x mask search picks the same interrupt as the walk of the priority order at the
+    /// limits of the latch, mask, in-service, mode and effect-latency states.
+    #[test]
+    fn recognize_masks_match_the_priority_walk_at_the_limits() {
+        let edges = recognize_register_limits()
+            .chain(recognize_single_latches())
+            .chain(recognize_latency_limits());
+        let taken = edges.filter(check_recognize).count();
+        assert!(taken > 0 && taken < 128 + 256 + 48, "{taken}");
+    }
+
+    // TRLC-LINKS: REQ-SIM-002
+    /// The same for random states: 200000 of them, and 2000 under Miri, which is about 100 times
+    /// slower and looks for undefined behaviour, not for wrong values. The limits are not left to
+    /// chance: the test above always checks all of them.
+    #[test]
+    fn recognize_masks_match_the_priority_walk() {
+        const CASES: usize = if cfg!(miri) { 2_000 } else { 200_000 };
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let taken = (0..CASES)
+            .filter(|_| check_recognize(&recognize_random_state(&mut next)))
+            .count();
+        assert!(taken > CASES / 20, "{taken}");
+    }
 
     // TRLC-LINKS: REQ-SIM-002
     #[test]

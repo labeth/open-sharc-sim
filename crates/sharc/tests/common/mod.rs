@@ -295,11 +295,16 @@ pub fn run_to(s: &mut Sharc, end: u32, max_steps: usize) -> u64 {
     panic!("did not reach {end:#x}, pc {:#x}", s.core.pc);
 }
 
+/// The address after a program at `CODE`.
+pub fn after(prog: &[u64]) -> u32 {
+    CODE + u32::try_from(prog.len()).expect("a short program")
+}
+
 /// The fixed-point value of PEx's register `n`.
 pub fn fx(s: &Sharc, n: usize) -> u32 {
-    ((s.core.pe[0].r[n] >> 8) & 0xFFFF_FFFF) as u32
+    (s.core.pe[0].r[n] >> 8) as u32
 }
 /// The fixed-point value of PEy's register `n`.
 pub fn sfx(s: &Sharc, n: usize) -> u32 {
-    ((s.core.pe[1].r[n] >> 8) & 0xFFFF_FFFF) as u32
+    (s.core.pe[1].r[n] >> 8) as u32
 }
