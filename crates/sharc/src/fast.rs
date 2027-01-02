@@ -756,6 +756,8 @@ struct BlockRun {
     p_w1: [u16; 4],
     next: u32,
     back_jump: bool,
+    /// An instruction accessed external memory.
+    ext: bool,
     slots: u8,
     dtarget: u32,
 }
@@ -900,6 +902,8 @@ pub(crate) struct Ran {
     pub insns: u64,
     /// The block ended with a taken backward jump (poll-loop detection at its target).
     pub back_jump: bool,
+    /// The block accessed external memory (code or data).
+    pub ext: bool,
 }
 
 impl Sharc {
@@ -1149,6 +1153,7 @@ impl Sharc {
             cycles: 0,
             insns: 0,
             back_jump: false,
+            ext: false,
         };
         let Some(l) = self.core.loop_top() else {
             return none;
@@ -1395,6 +1400,7 @@ impl Sharc {
                 cycles: 0,
                 insns: 0,
                 back_jump: false,
+                ext: false,
             };
         }
         self.jit_state(body, total, end.j);
@@ -1409,6 +1415,7 @@ impl Sharc {
             cycles: ctx.acc,
             insns: total,
             back_jump: false,
+            ext: false,
         }
     }
 
@@ -1618,6 +1625,7 @@ impl Sharc {
             p_w1: self.core.dag_written[1],
             next: blk.pc,
             back_jump: false,
+            ext: false,
             slots: 0,
             dtarget: 0,
         }
@@ -2232,6 +2240,7 @@ impl Sharc {
             r.slots = 3; // two slots after this instruction
         }
         if r.xcode || x.ext_data {
+            r.ext = true;
             let w = self.side.take_mem_stalls();
             self.poll_epoch += (w != 0) as u64;
             x.c += w;
@@ -2382,6 +2391,7 @@ impl Sharc {
             cycles: r.acc,
             insns: r.done,
             back_jump: r.back_jump,
+            ext: r.ext,
         }
     }
 

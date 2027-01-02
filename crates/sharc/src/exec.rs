@@ -1912,8 +1912,11 @@ impl Sharc {
         self.stats.block += r.insns;
         self.advance(r.cycles);
         self.log_state(RunLog::BLOCK);
-        // external fetches may have moved bus events earlier
-        t.limit = t.limit.min(self.event_limit(bus));
+        // external accesses may have moved bus events earlier; without them the bus was not
+        // called, and its next event and DMA access only come closer as time goes on
+        if r.ext {
+            t.limit = t.limit.min(self.event_limit(bus));
+        }
         if r.back_jump {
             let at = self.core.pc;
             self.poll_check(
