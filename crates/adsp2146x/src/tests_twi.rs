@@ -151,3 +151,35 @@ fn twi_slave_receives_and_transmits() {
     assert_eq!(o, 0x77);
     assert_ne!(t.rn("TWIIRPTL") & (1 << 3), 0); // SOVF: SCOMP still set at the new address phase
 }
+
+// TRLC-LINKS: REQ-SIM-008
+#[test]
+fn twi_master_disabled_during_a_transfer() {
+    // HWR A-248: clearing TWIMEN aborts the transfer and resets the master logic, also between
+    // two transfers joined by a repeated start
+    let mut t = T::noboot();
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let regs = Regs {
+        log,
+        mem: [0; 16],
+        ptr: None,
+    };
+    t.c.i2c.push((0x1A, Box::new(regs)));
+    t.wn("TWIMITR", 8 | (1 << 7));
+    t.wn("TWIDIV", 47 | (47 << 8));
+    t.wn("TWIMADDR", 0x1A);
+    let scl = 8 * 94 * 1_000_000_000_000u64 / 75_000_000;
+    let status = |t: &mut T| t.rn("TWIMSTAT") & 0x101; // TWIMPROG, TWIBUSY
+                                                       // transmit, one byte, repeated start: the byte ends 19 SCL periods after the start
+    for periods in [5, 19] {
+        t.wn("TXTWI8", 1);
+        t.wn("TWIMCTL", 1 | (1 << 5) | (1 << 6));
+        assert_eq!(status(&mut t), 0x101);
+        t.run(scl * periods + scl / 2);
+        assert_ne!(status(&mut t), 0);
+        t.wn("TWIMCTL", 0);
+        assert_eq!(status(&mut t), 0);
+        t.wn("TWIFIFOCTL", 1);
+        t.wn("TWIFIFOCTL", 0);
+    }
+}

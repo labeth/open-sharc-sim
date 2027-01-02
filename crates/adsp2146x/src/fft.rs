@@ -135,6 +135,14 @@ struct Phase {
 }
 
 // TRLC-LINKS: REQ-SIM-008
+/// A dimension V or H of a transform is 16..256 (HWR 7-25, table A-41).
+fn fft_dims_ok(ctl2: u32) -> bool {
+    let dim_ok = |log2: u32| (4..=8).contains(&(log2 & 0xF));
+    let large = (ctl2 >> 21) & 0xFF != 0;
+    dim_ok(ctl2 >> 3) && (!large || dim_ok(ctl2 >> 12))
+}
+
+// TRLC-LINKS: REQ-SIM-008
 /// Phases from FFTCTL2. The DMA moves words, the index stepping by the modifier per
 /// word (HWR 7-22..7-26: counts of 2N words). Large FFTs: the vertical and horizontal
 /// inputs are read with modify 2H / 2V over a circular buffer of 2N - 1 (7-25, 7-26),
@@ -257,6 +265,10 @@ impl Adsp2146x {
         let w: Vec<u32> = (0..6u32)
             .map(|k| self.fft_rd(top - 5 + k, ov, link))
             .collect();
+        if w[3] & 0xFFFF == 0 {
+            self.unimpl("FFT TCB with a count of 0");
+            return None;
+        }
         Some((
             Walk {
                 i: 0x80000 | (w[5] & 0x7FFFF),
@@ -492,6 +504,11 @@ impl Adsp2146x {
     // TRLC-LINKS: REQ-SIM-008
     pub(crate) fn fft_event(&mut self, link: &mut dyn CoreLink) {
         self.fft.ev = None;
+        let wait = self.arb_job_wait();
+        if wait > 0 {
+            self.fft.ev = Some(self.sched.at(self.now + wait, Ev::Fft));
+            return;
+        }
         for (a, v) in std::mem::take(&mut self.fft.pending) {
             self.mem_wr32(a, v, link);
         }
@@ -525,14 +542,18 @@ impl Adsp2146x {
             );
             return;
         }
+        if !fft_dims_ok(self.ffv(CTL2)) {
+            self.unimpl("FFT started with a dimension outside 16..256 (HWR 7-25)");
+            return;
+        }
         self.fft.busy = true;
-        let rd0 = self.arb.rd_cnt;
-        let cyc = self.fft_run(link);
-        let at = self.now + self.pclk_ps(cyc);
-        use crate::arb::{grp, Req};
-        let (rd, wr) = (self.arb.rd_cnt - rd0, self.fft.pending.len() as u64);
-        self.arb_spread((Req::new(grp::M, 0), false, rd), (self.now, at), link);
-        self.arb_spread((Req::new(grp::N, 0), true, wr), (self.now, at), link);
+        self.arb_job_begin();
+        let work = crate::arb::Work {
+            cycles: self.fft_run(link),
+            burst: (0, 0),
+        };
+        let writes: Vec<u32> = self.fft.pending.iter().map(|w| w.0).collect();
+        let at = self.arb_job(work, &writes, link);
         self.fft.ev = Some(self.sched.at(at, Ev::Fft));
     }
 
@@ -589,6 +610,7 @@ impl Adsp2146x {
         if v & FFT_RST != 0 {
             if let Some(e) = self.fft.ev.take() {
                 self.sched.cancel(e);
+                self.arb_job_stop();
             }
             self.fft.busy = false;
             self.fft.armed = false;

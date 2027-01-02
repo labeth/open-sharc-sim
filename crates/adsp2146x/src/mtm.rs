@@ -68,27 +68,33 @@ impl Adsp2146x {
         if !self.mtm.active {
             return;
         }
+        if self.mtm_done(link) {
+            return;
+        }
         let mut words = 0u64;
         let mut t = self.now;
-        while words < 32 {
-            if self.mtm_done(link) {
-                return;
-            }
+        while words < 32 && self.mtm_left() {
             t = self.mtm_word(t, link);
             words += 1;
         }
-        // 12 PCLK per 64-bit pair
+        // 12 PCLK per 64-bit pair (HWR 6-6); the transfer ends when its last words are moved
         let at = (self.now + self.pclk_ps(6 * words)).max(t);
         self.mtm.ev = Some(self.sched.at(at, Ev::Mtm));
     }
 
     // TRLC-LINKS: REQ-SIM-008
+    /// Words are left to move: neither count is zero.
+    fn mtm_left(&self) -> bool {
+        self.mv(CR) != 0 && self.mv(CW) != 0
+    }
+
+    // TRLC-LINKS: REQ-SIM-008
     /// A count reached zero: the transfer ends (counts that differ are reported).
     fn mtm_done(&mut self, link: &mut dyn CoreLink) -> bool {
-        let (cr, cw) = (self.mv(CR), self.mv(CW));
-        if cr != 0 && cw != 0 {
+        if self.mtm_left() {
             return false;
         }
+        let (cr, cw) = (self.mv(CR), self.mv(CW));
         if cr != cw {
             self.info(format!(
                 "MTM: source count {cr} and destination count {cw} differ"

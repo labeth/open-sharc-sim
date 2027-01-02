@@ -92,6 +92,9 @@ pub(crate) struct IrqState {
     dpi_in: u32,
     /// DPI bits that follow their source (TWI, UART RX), HWR 2-11
     dpi_levelbits: u32,
+    /// Of these, the ones latched by an event: they stay until DPI_IRPTL is read.
+    #[cfg_attr(feature = "snapshot", serde(default))]
+    dpi_events: u32,
 }
 
 impl Adsp2146x {
@@ -294,9 +297,34 @@ impl Adsp2146x {
     }
 
     // TRLC-LINKS: REQ-SIM-008
-    /// A level-acknowledged DPI input: its latch bit is the masked request.
+    /// DPI_IMASK_RE written: the latch bits of TWII and UARTRXI follow the masked request
+    /// (HWR 2-11, open question 6), so a request that is already there appears when it is
+    /// unmasked and goes when it is masked.
+    fn dpi_mask_changed(&mut self, link: &mut dyn CoreLink) {
+        let bits = self.irq.dpi_levelbits;
+        let held = self.irq.dpi_in & self.ir(DPI_IMASK_RE) | self.irq.dpi_events;
+        let requests = bits & held;
+        let lat = self.ir(DPI_IRPTL) & !bits | requests;
+        self.ir_set(DPI_IRPTL, lat);
+        self.dpi_outputs(link);
+    }
+
+    // TRLC-LINKS: REQ-SIM-008
+    /// An event of a level-acknowledged DPI input (a receive DMA is complete): latched if
+    /// unmasked, and cleared by reading DPI_IRPTL "for DMA mode only" (HWR 21-19).
+    pub(crate) fn dpi_irq_latch(&mut self, bit: u32, link: &mut dyn CoreLink) {
+        let b = 1u32 << bit & self.ir(DPI_IMASK_RE);
+        self.irq.dpi_events |= b;
+        let lat = self.ir(DPI_IRPTL) | b;
+        self.ir_set(DPI_IRPTL, lat);
+        self.dpi_outputs(link);
+    }
+
+    // TRLC-LINKS: REQ-SIM-008
+    /// A level-acknowledged DPI input: its latch bit is the masked request, or a latched event.
     fn dpi_level_latch(&self, lat: u32, b: u32, level: bool) -> u32 {
-        if level && self.ir(DPI_IMASK_RE) & b != 0 {
+        let request = level && self.ir(DPI_IMASK_RE) & b != 0;
+        if request || self.irq.dpi_events & b != 0 {
             lat | b
         } else {
             lat & !b
@@ -318,6 +346,7 @@ impl Adsp2146x {
             DAI_IRPTL_LS => Some(self.ir(DAI_IRPTL_L)),
             DPI_IRPTL => {
                 let keep = self.irq.dpi_levelbits & self.irq.dpi_in & self.ir(DPI_IMASK_RE);
+                self.irq.dpi_events = 0;
                 self.r.set(i, v & keep);
                 self.dpi_outputs(link);
                 Some(v)
@@ -351,6 +380,9 @@ impl Adsp2146x {
                 self.dai_outputs(link);
             }
         }
+        if id == DPI_IMASK_RE {
+            self.dpi_mask_changed(link);
+        }
         // DAI_IRPTL_PRI changed while bits are latched: pending bits stay where they were
         // captured (open question 7).
         true
@@ -368,6 +400,7 @@ impl Adsp2146x {
         self.irq.src_level = [false; 32];
         self.irq.dai_in = 0;
         self.irq.dpi_in = 0;
+        self.irq.dpi_events = 0;
         // link port boot: P1I is the LP0 interrupt at reset (HWR 24-21)
         if self.spec().boot.supports(4) && self.cfg.boot_cfg == 4 {
             let v = (self.ir(PICR0) & !(0x1F << 5)) | ((src::LP0 as u32) << 5);

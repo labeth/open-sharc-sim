@@ -487,6 +487,69 @@ fn spi_master_core_tx_with_device() {
     assert_eq!(l.last().unwrap(), &(0xFFFF_FFFF, 0, false));
 }
 
+// TRLC-LINKS: REQ-SIM-008
+/// The MOSI words of `bits` bits in the order sent.
+fn sent_words(log: &std::cell::RefCell<Vec<(u32, u8, bool)>>, bits: u8) -> Vec<u32> {
+    let l = log.borrow();
+    l.iter().filter(|e| e.1 == bits).map(|e| e.0).collect()
+}
+
+// TRLC-LINKS: REQ-SIM-008
+#[test]
+fn spi_master_core_tx_sends_a_word_written_during_a_transfer() {
+    // HWR 16-14: TIMOD = 01 starts a transfer "upon write to TXSPI and previous transfer
+    // completed"; 16-23: programs write TXSPI well before the load to the shift register
+    let mut t = T::noboot();
+    let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let echo = Echo {
+        log: log.clone(),
+        next: 0,
+    };
+    t.c.spi.push(((0, None), Box::new(echo)));
+    t.wr(0x1005, 4 << 1);
+    t.wr(0x1000, (1 << 14) | (1 << 12) | (1 << 9) | 1);
+    t.wr(0x1003, 0xA5);
+    t.run(1_000_000); // the first word is in the shift register
+    t.wr(0x1003, 0x3C);
+    t.run(100_000_000);
+    assert_eq!(sent_words(&log, 8), [0xA5, 0x3C]);
+    assert_eq!(t.rd(0x1002) & (1 << 3), 0); // TXS: sent
+}
+
+// TRLC-LINKS: REQ-SIM-008, REQ-SIM-011
+#[test]
+fn spi_master_packed_words_are_sent_whole() {
+    // HWR 16-22: with PACKEN 0xXXLMXXJK sends 0xJK, then 0xLM
+    let mut t = T::noboot();
+    let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let echo = Echo {
+        log: log.clone(),
+        next: 0,
+    };
+    t.c.spi.push(((0, None), Box::new(echo)));
+    t.wr(0x1005, 2 << 1);
+    let ctl = (1 << 14) | (1 << 12) | (1 << 15) | (1 << 9);
+    t.wr(0x1000, ctl | 1);
+    t.wr(0x1003, 0x0034_0012);
+    t.run(100_000_000);
+    assert_eq!(sent_words(&log, 8), [0x12, 0x34]);
+    assert_eq!(t.rd(0x1006), 0x0002_0001);
+    // transmit DMA with the interrupt after the last bit (INTETC): both bytes of the last word
+    t.wr(0x1000, 0);
+    log.borrow_mut().clear();
+    t.c.wr(0x91000, 0x0078_0056);
+    t.wr(0x1080, 0x91000 & 0x7FFFF);
+    t.wr(0x1081, 1);
+    t.wr(0x1082, 1);
+    t.wr(0x1000, ctl | 2);
+    t.wr(0x1084, 1 | 8);
+    // one byte: 8 bits x 8 PCLK at 75 MHz = 853 ns
+    t.run(900_000);
+    assert_eq!((sent_words(&log, 8), t.c.latched[1]), (vec![0x56], 0));
+    t.run(100_000_000);
+    assert_eq!((sent_words(&log, 8), t.c.latched[1]), (vec![0x56, 0x78], 1));
+}
+
 // TRLC-LINKS: REQ-SIM-008, REQ-SIM-011
 #[test]
 fn spi_master_rx_dma_chained() {
@@ -519,6 +582,36 @@ fn spi_master_rx_dma_chained() {
     // PCI after TCB 1 and the end of chain: two DMA interrupts on P1I
     assert_eq!(t.c.latched[1], 2);
     assert_eq!(t.rd(0x1084) & (1 << 15), 0);
+}
+
+// TRLC-LINKS: REQ-SIM-008, REQ-SIM-011
+#[test]
+fn spi_master_chain_starts_on_the_chain_pointer_write() {
+    // HWR 16-28: with the port, its DMA and chaining enabled and II, IM, C initialised, the
+    // write to CPSPI begins the chain
+    let mut t = T::noboot();
+    let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let echo = Echo {
+        log: log.clone(),
+        next: 0,
+    };
+    t.c.spi.push(((0, None), Box::new(echo)));
+    for (k, w) in [0u32, 1, 1, 0x91001 & 0x7FFFF].into_iter().enumerate() {
+        t.c.wr(0x90210 + k as u32, w);
+    }
+    t.c.wr(0x91000, 0x11);
+    t.c.wr(0x91001, 0x22);
+    t.wr(0x1005, 2 << 1);
+    t.wr(0x1000, (1 << 14) | (1 << 12) | (1 << 9) | 2);
+    t.wr(0x1084, 1 | 4 | 0x10); // SPIDEN, transmit, INTEN, SPICHEN
+    t.wr(0x1080, 0x91000 & 0x7FFFF);
+    t.wr(0x1081, 1);
+    t.wr(0x1082, 1);
+    t.run(1_000_000);
+    assert_eq!(sent_words(&log, 8), []);
+    t.wr(0x1083, 0x90213 & 0x7FFFF);
+    t.run(100_000_000);
+    assert_eq!(sent_words(&log, 8), [0x11, 0x22]);
 }
 
 // TRLC-LINKS: REQ-SIM-011
@@ -568,6 +661,26 @@ fn spi_multimaster_error() {
     assert!(t.c.line[1]);
     t.wr(0x1002, 1 << 1);
     assert!(!t.c.line[1]);
+}
+
+// TRLC-LINKS: REQ-SIM-008
+#[test]
+fn spi_multimaster_error_during_a_word() {
+    // the error disables the port: the word it interrupts is dropped, and a slave enabled
+    // afterwards starts with a whole word
+    let mut t = T::noboot();
+    t.p.spi_set_ds(0, true, &mut t.c);
+    t.wr(0x1005, 4 << 1);
+    t.wr(0x1000, (1 << 14) | (1 << 12) | (1 << 9) | (1 << 4) | 1);
+    t.wr(0x1003, 0xA5);
+    t.run(100_000);
+    t.p.spi_set_ds(0, false, &mut t.c);
+    assert_ne!(t.rd(0x1002) & (1 << 1), 0);
+    t.wr(0x1002, 1 << 1);
+    t.wr(0x1000, (1 << 14) | (1 << 9) | 1); // slave
+    t.wr(0x1003, 0x3C);
+    assert_eq!(t.p.spi_slave_xfer(0, (0x81, 8), &mut t.c), 0x3C);
+    assert_eq!(t.rd(0x1004), 0x81);
 }
 
 // TRLC-LINKS: REQ-SIM-008
@@ -870,6 +983,28 @@ fn ep_dma_standard_and_circular() {
     assert_eq!(got, [0xA1, 0xA2, 0xA0, 0xA1, 0xA2, 0xA0, 0xA1]);
 }
 
+// TRLC-LINKS: REQ-SIM-008, REQ-SIM-011
+#[test]
+fn ep_dma_interrupts_after_its_last_word() {
+    // the interrupt comes at the end of the block, not before the external port has moved
+    // its words
+    let mut t = T::noboot();
+    t.wn("AMICTL0", 1 | (31 << 6)); // bank 0 AMI, 31 wait states
+    t.wn("IIEP0", 0x91000);
+    t.wn("IMEP0", 1);
+    t.wn("ICEP0", 8);
+    t.wn("EIEP0", 0x20_0000);
+    t.wn("EMEP0", 1);
+    t.wn("DMAC0", 1 | 2);
+    let start = t.c.now;
+    while t.c.latched[9] == 0 {
+        assert_ne!(t.rn("DMAC0") & (1 << 20), 0); // DMAS
+        t.run(1000);
+    }
+    let busy = t.p.dma_stats().ext.busy_ps as Ps;
+    assert!(busy > 0 && t.c.now - start >= busy, "{busy}");
+}
+
 // TRLC-LINKS: REQ-SIM-008
 #[test]
 fn ep_dma_chained_direction_on_the_fly() {
@@ -911,9 +1046,12 @@ fn mtm_block_copy_timing_and_interrupt() {
     t.wn("CMTMW", 10);
     t.wn("MTMCTL", 2); // flush
     t.wn("MTMCTL", 1);
-    assert_ne!(t.rn("MTMCTL") & (3 << 16), 0);
-    // 2 PCLK latency + 5 x 12 PCLK at 75 MHz
-    t.run(62 * 1_000_000_000_000 / 75_000_000 + 1);
+    // 2 PCLK latency + 5 x 12 PCLK at 75 MHz (HWR 6-6)
+    let end = 62 * 1_000_000_000_000 / 75_000_000;
+    t.run(end - 1000);
+    let active = t.rn("MTMCTL") & (3 << 16);
+    assert_eq!((active, t.c.latched[15]), (3 << 16, 0));
+    t.run(1001);
     for i in 0..10 {
         assert_eq!(t.c.rd(0x99000 + i), 0xC0 + i);
     }

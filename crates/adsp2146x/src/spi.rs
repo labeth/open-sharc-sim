@@ -687,9 +687,15 @@ impl Adsp2146x {
     }
 
     // TRLC-LINKS: REQ-SIM-008
+    /// With packing, the second byte of the current word is still to be transferred.
+    fn pack_second(&self, u: usize) -> bool {
+        self.sr(u, CTL) & PACKEN != 0 && self.spi[u].pack_half
+    }
+
+    // TRLC-LINKS: REQ-SIM-008
     /// Transmit DMA done and every word sent.
     fn tx_dma_drained(&self, u: usize) -> bool {
-        let idle = self.dma_tx_mode(u) && !self.dma_active(u);
+        let idle = self.dma_tx_mode(u) && !self.dma_active(u) && !self.pack_second(u);
         idle && self.spi[u].fifo.is_empty() && self.sr(u, STAT) & ST_TXS == 0
     }
 
@@ -947,13 +953,13 @@ impl Adsp2146x {
     }
 
     // TRLC-LINKS: REQ-SIM-008
+    /// Multimaster error: SPIMS and SPIEN clear, which disables the port (HWR 16-33), so the
+    /// word in progress is given up with the buffers (A-224).
     fn spi_mme(&mut self, u: usize, link: &mut dyn CoreLink) {
         self.sr_clr(u, CTL, SPIMS | SPIEN);
+        self.spi_disable(u);
         self.sr_or(u, STAT, ST_MME);
         self.sr_or(u, DMAC, D_SPIMME);
-        if let Some(e) = self.spi[u].mev.take() {
-            self.sched.cancel(e);
-        }
         self.info(format!(
             "{} multimaster error (SPI_DS_I asserted while master)",
             uname(u)
@@ -994,10 +1000,17 @@ impl Adsp2146x {
     }
 
     // TRLC-LINKS: REQ-SIM-008
+    /// Whether an idle master starts its next word by itself: the second byte of a packed
+    /// word (HWR 16-22), a TXSPI word written during the transfer with TIMOD = 01 (a transfer
+    /// starts "upon write to TXSPI and previous transfer completed", HWR 16-14 table 16-6),
+    /// or a DMA that goes on.
     fn master_continue(&self, u: usize) -> bool {
         let ctl = self.sr(u, CTL);
+        if self.pack_second(u) {
+            return true;
+        }
         if timod(ctl) != 2 {
-            return false;
+            return timod(ctl) == 1 && self.sr(u, STAT) & ST_TXS != 0;
         }
         if self.dma_tx_mode(u) {
             return self.sr(u, STAT) & ST_TXS != 0;
@@ -1208,6 +1221,8 @@ impl Adsp2146x {
             CP => {
                 self.r.store(i, v);
                 self.spi_dma_try_start(u, link);
+                // the first DMA of the chain starts here (HWR 16-28)
+                self.spi_master_dma_kick(u, link);
             }
             C => self.spi_count_write((i, u), v, link),
             _ => return false,

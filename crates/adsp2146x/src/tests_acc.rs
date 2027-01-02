@@ -1,8 +1,11 @@
 // ENGMODEL-OWNER-UNIT: FU-ADSP2146X
 //! FIR/IIR accelerator tests.
 
+use crate::acc::{iir_load_cycles, FirCfg};
 use crate::sf::{Flags, Rnd, F32};
 use crate::tests::T;
+use crate::ResetKind;
+use sim_core::Ps;
 
 // TRLC-LINKS: REQ-SIM-008
 fn f(x: f32) -> u32 {
@@ -75,7 +78,7 @@ fn fir_single_channel_window_and_writeback() {
         let exact: f64 = (0..n).map(|i| c[i] as f64 * x[k + n - 1 - i] as f64).sum();
         assert!((want as f64 - exact).abs() < 1e-5);
     }
-    // index write back: II + W, OI + W (HWR 7-41)
+    // index write back: II + W, OI + W (HWR 7-45)
     assert_eq!(t.c.rd(0x9E20B), 0x9E100 + w as u32);
     assert_eq!(t.c.rd(0x9E207), 0x9E300 + w as u32);
     let st = t.rn("FIRDMASTAT");
@@ -86,8 +89,8 @@ fn fir_single_channel_window_and_writeback() {
 // TRLC-LINKS: REQ-SIM-008
 #[test]
 fn fir_acc0_is_one_request_per_completion() {
-    // Application code that routes ACC0I to P15I (PICR2 bits 19-15 = 0x1B), runs two channels
-    // and acknowledges with RTI only (never reads FIRDMASTAT): one latch, no held line.
+    // ACC0I on P15I (PICR2 bits 19-15 = 0x1B), two channels, FIRDMASTAT not read in between: one
+    // latch, no held line (origin in acc.rs: learnt from the maker's DSP firmware).
     let mut t = T::noboot();
     let v = t.rd(0x2202);
     t.wr(0x2202, (v & !(0x1F << 15)) | (0x1B << 15));
@@ -202,7 +205,11 @@ fn iir_one_biquad_matches_direct_form() {
     }
     t.wn("CPIIR", 0x9F20C);
     t.wn("IIRCTL1", 1 | (1 << 8));
-    t.run(100_000_000);
+    // coefficient pass 18 + 14B, data pass 36 + 5BW - 7 PCLK (HWR 7-74, DOC-1709)
+    let cyc = (18 + 14) + (36 + 5 * 8 - 7);
+    t.run(cyc * 1_000_000_000_000 / 75_000_000 - 1000);
+    assert_eq!(t.c.rd(0x9F300), 0);
+    t.run(2000);
     // reference in f64
     let (mut x1, mut x2, mut y1, mut y2) = (0f64, 0f64, 0f64, 0f64);
     for k in 0..8 {
@@ -214,6 +221,85 @@ fn iir_one_biquad_matches_direct_form() {
     }
     // the coefficient-load pass must not count as a processed window: one window done
     assert_eq!(t.rn("IIRDMASTAT") & 0x40, 0x40);
+}
+
+// TRLC-LINKS: REQ-SIM-008
+/// The coefficient pass is one PCLK shorter for an even number of biquads (DOC-1709).
+#[test]
+fn iir_coefficient_pass_times() {
+    assert_eq!(iir_load_cycles(1, false), 18 + 14);
+    assert_eq!(iir_load_cycles(2, false), 17 + 28);
+    assert_eq!(iir_load_cycles(3, true), 18 + 84);
+}
+
+// TRLC-LINKS: REQ-SIM-008
+/// Decimation by M adds 7(W - 1)(M - 1) PCLK (HWR 7-50); interpolation adds nothing.
+#[test]
+fn fir_decimation_takes_longer() {
+    let (n, w) = (16u32, 8u32);
+    let ctl2 = (n - 1) | w << 14 | 3 << 25; // ratio 4
+    let single = 49 + 4 * 16 + 8 * (16 / 4 + 2);
+    assert_eq!(FirCfg::new(0, ctl2).cycles(), single);
+    assert_eq!(FirCfg::new(0, ctl2 | 1 << 29).cycles(), single + 7 * 7 * 3);
+    assert_eq!(FirCfg::new(0, ctl2 | 3 << 29).cycles(), single);
+}
+
+// TRLC-LINKS: REQ-SIM-008
+/// A channel of coefficients and inputs 0.5 with FIRCTL2 `ctl2`, its TCB in CPFIR.
+fn fir_halves(ctl2: u32) -> T {
+    let mut t = T::noboot();
+    for k in 0..64 {
+        t.c.wr(0x9E000 + k, f(0.5));
+        t.c.wr(0x9E100 + k, f(0.5));
+    }
+    let output = [0x9E300, 64, 1, 0x9E300];
+    let input = [0x9E100, 64, 1, 0x9E100];
+    let head = [0, 9, 1, 0x9E000];
+    let tcb = [&head[..], &output, &input, &[ctl2]].concat();
+    for (k, x) in (0..).zip(tcb) {
+        t.c.wr(0x9E200 + k, x);
+    }
+    t.wn("CPFIR", 0x9E20C);
+    t
+}
+
+// TRLC-LINKS: REQ-SIM-008
+/// The window is a multiple of the interpolation ratio (HWR 7-41).
+#[test]
+fn an_interpolation_window_off_the_ratio_is_reported() {
+    let mut t = fir_halves(8 | 6 << 14 | 3 << 25 | 3 << 29); // 9 taps, window 6, ratio 4
+    t.wn("FIRCTL1", 1 | 1 << 8);
+    t.run(10_000_000);
+    let log = t.p.take_log();
+    assert!(log.iter().any(|l| l.unimpl && l.msg.contains("multiple")));
+    let written = (0..6).map(|k| t.c.rd(0x9E300 + k) != 0);
+    let whole = [true, true, true, true, false, false];
+    assert_eq!(written.collect::<Vec<_>>(), whole);
+}
+
+// TRLC-LINKS: REQ-SIM-008
+#[test]
+fn a_fir_enabled_before_its_dma_is_reported() {
+    let mut t = fir_halves(8 | 4 << 14);
+    t.wn("FIRCTL1", 1);
+    assert!(t.p.take_log().iter().all(|l| !l.unimpl));
+    t.wn("FIRCTL1", 1 | 1 << 8);
+    assert!(t.p.take_log().iter().any(|l| l.unimpl));
+}
+
+// TRLC-LINKS: REQ-SIM-008
+/// A read keeps the flags of the last MAC operations (HWR 7-48); a reset ends them.
+#[test]
+fn a_reset_clears_the_flags_of_the_last_mac_operations() {
+    let mut t = fir_halves(8 | 4 << 14);
+    for k in 0..64 {
+        t.c.wr(0x9E100 + k, 0);
+    }
+    t.wn("FIRCTL1", 1 | 1 << 8);
+    t.run(10_000_000);
+    assert_ne!((t.rn("FIRMACSTAT"), t.rn("FIRMACSTAT")).1, 0);
+    t.reset(ResetKind::PowerOn);
+    assert_eq!((t.rn("FIRMACSTAT"), t.rn("FIRMACSTAT")), (0, 0));
 }
 
 // TRLC-LINKS: REQ-SIM-008
@@ -304,6 +390,51 @@ fn fft_small_matches_dft() {
     t.run(100_000_000);
     check_bins(&t, (&x, false), (0x9C400, 1e-4));
     assert_ne!(t.rn("FFTDMASTAT") & 0x20, 0); // output DMA done
+}
+
+// TRLC-LINKS: REQ-SIM-008
+/// Starts an FFT with FFTCTL2 `ctl2` whose data TCBs count `count` words; its reports.
+fn fft_reports(ctl2: u32, count: u32) -> Vec<String> {
+    let mut t = T::noboot();
+    t.wn("PMCTL1", 2 << 17);
+    let mut tcbs = TcbWriter { at: 0x9C200 };
+    let icp = tcbs.put(&mut t, [0, 0, count, 1, 0x9C100], false);
+    let ocp = tcbs.put(&mut t, [0, 0, count, 1, 0x9C400], false);
+    t.wn("FFTCTL2", ctl2);
+    t.wn("FFTCTL1", 2 | 4 | 8);
+    t.wn("CPIFFT", icp);
+    t.wn("CPOFFT", ocp);
+    t.run(100_000_000);
+    let log = t.p.take_log().into_iter().filter(|l| l.unimpl);
+    log.map(|l| l.msg).collect()
+}
+
+// TRLC-LINKS: REQ-SIM-008
+/// V and H are 16..256 (HWR 7-25, table A-41); other codes are reported, not computed.
+#[test]
+fn an_fft_dimension_outside_its_range_is_reported() {
+    for ctl2 in [
+        0,
+        3 << 3,
+        9 << 3,
+        15 << 3,
+        5 << 3 | 1 << 21,
+        5 << 3 | 9 << 12 | 1 << 21,
+    ] {
+        let r = fft_reports(ctl2, 32);
+        assert!(
+            r.iter().any(|m| m.contains("dimension")),
+            "{ctl2:#x}: {r:?}"
+        );
+    }
+    assert_eq!(fft_reports(4 << 3, 32), Vec::<String>::new());
+}
+
+// TRLC-LINKS: REQ-SIM-008
+#[test]
+fn an_fft_tcb_without_words_is_reported() {
+    let r = fft_reports(4 << 3, 0);
+    assert!(r.iter().any(|m| m.contains("count of 0")), "{r:?}");
 }
 
 /// Writes FFT TCBs [CP, B, L, C, M, I] 8 words apart.
@@ -414,4 +545,136 @@ fn fft_large_recipe_matches_dft() {
     let worst = check_bins(&t, (&x, true), (OUT, 1e-3));
     assert!(worst < 1e-3);
     assert_ne!(t.rn("FFTDMASTAT") & 0x20, 0);
+}
+
+/// Time of one PCLK in the tests with a clock of 75 MHz.
+const PCLK_PS: Ps = 1_000_000_000_000 / 75_000_000;
+
+// TRLC-LINKS: REQ-SIM-011
+/// Starts a channel of 64 taps and 32 outputs with coefficients at 0x9E000, input at 0x9E100 and
+/// output at 0x9E300; returns the time that its formula gives.
+fn start_fir_64_32(t: &mut T) -> Ps {
+    let (n, w) = (64u32, 32u32);
+    let ctl2 = (n - 1) | (w << 14);
+    let tcb = [
+        0, n, 1, 0x9E000, 0x9E300, 256, 1, 0x9E300, 0x9E100, 256, 1, 0x9E100, ctl2,
+    ];
+    for (a, v) in (0x9E200..).zip(tcb) {
+        t.c.wr(a, v);
+    }
+    t.wn("CPFIR", 0x9E20C);
+    t.wn("FIRCTL1", 1 | (1 << 8));
+    FirCfg::new(1 | (1 << 8), ctl2).cycles() * PCLK_PS
+}
+
+// TRLC-LINKS: REQ-SIM-011
+/// A serial port sends 64 words while the channel runs (I2S master, SCLK = PCLK/8).
+fn start_sport_dma(t: &mut T) {
+    t.wn("IISP0A", 0x9A000);
+    t.wn("IMSP0A", 1);
+    t.wn("CSP0A", 64);
+    t.wn("DIV0", (31 << 16) | (1 << 1));
+    t.wn(
+        "SPCTL0",
+        (1 << 11) | (1 << 10) | (23 << 4) | 1 | (1 << 25) | (1 << 18) | (1 << 15),
+    );
+}
+
+// TRLC-LINKS: REQ-SIM-011
+/// Whether the channel is done.
+fn fir_done(t: &mut T) -> bool {
+    t.rn("FIRDMASTAT") & 0x60 == 0x60
+}
+
+// TRLC-LINKS: REQ-SIM-011
+#[test]
+fn a_fir_run_waits_for_the_dma_of_a_serial_port() {
+    // (a port sends, the waits are counted, the run is over at the time of its formula)
+    for (port, waits, in_time) in [
+        (false, true, true),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        let mut t = T::noboot();
+        t.p.set_accelerator_waits(waits);
+        let time = start_fir_64_32(&mut t);
+        if port {
+            start_sport_dma(&mut t);
+        }
+        t.run(time + PCLK_PS);
+        assert_eq!(fir_done(&mut t), in_time, "port {port}, waits {waits}");
+        // it ends later by the time that the port held the bus, and not by more
+        t.run(time);
+        let st = t.p.dma_stats();
+        let held = st.group[crate::dma_grp::A as usize].busy_ps;
+        let waited = st.accelerator_wait_ps;
+        assert!(waited <= held, "{waited} {held}");
+        assert_eq!(waited > 0, port && waits);
+        assert_eq!(fir_done(&mut t), !in_time);
+    }
+}
+
+// TRLC-LINKS: REQ-SIM-011
+/// Core cycles of the running channel in which an access to `addr` meets a DMA word.
+fn core_waits(addr: u32, waits: bool) -> u64 {
+    let mut t = T::noboot();
+    t.p.set_accelerator_waits(waits);
+    let end = start_fir_64_32(&mut t);
+    let core = PCLK_PS / 2;
+    let hits = (0..end / core)
+        .map(|k| u64::from(t.p.core_block_conflict(addr, k * core)))
+        .sum();
+    let st = t.p.dma_stats();
+    assert_eq!(st.core_accelerator_stalls, hits);
+    hits
+}
+
+// TRLC-LINKS: REQ-SIM-011
+#[test]
+fn the_core_waits_for_a_fir_run_in_the_same_block_only() {
+    // 13 + 64 + 63 + 32 words are read and 34 are written; each costs the core two cycles at most,
+    // wherever in a core cycle it begins
+    let same = core_waits(0x9E800, true);
+    assert!((206..=2 * 206).contains(&same), "{same} core cycles");
+    assert_eq!(core_waits(0xB_8000, true), 0, "another block");
+    assert_eq!(core_waits(0x9E800, false), 0, "switched off");
+}
+
+// TRLC-LINKS: REQ-SIM-011
+/// Above 1024 taps the second pass moves its inputs and the sums as well (HWR 7-33, fig. 7-5).
+#[test]
+fn the_passes_of_a_long_fir_run_move_their_words() {
+    let words = |taps: u32| {
+        let mut t = T::noboot();
+        let ctl2 = (taps - 1) | (32 << 14);
+        let tcb = [
+            0, taps, 1, 0x9C000, 0x9E300, 256, 1, 0x9E300, 0x9E400, 2048, 1, 0x9E400, ctl2,
+        ];
+        for (a, v) in (0x9E200..).zip(tcb) {
+            t.c.wr(a, v);
+        }
+        t.wn("CPFIR", 0x9E20C);
+        t.wn("FIRCTL1", 1 | (1 << 8));
+        let st = t.p.dma_stats();
+        [crate::dma_grp::M, crate::dma_grp::N].map(|g| st.group[g as usize].grants)
+    };
+    assert_eq!(words(1024), [13 + 1024 + 1023 + 32, 34]);
+    assert_eq!(words(1025), [13 + 1025 + 1024 + 32 + 31 + 32, 34 + 32]);
+}
+
+// TRLC-LINKS: REQ-SIM-011
+#[test]
+fn a_stopped_fir_run_holds_no_block() {
+    let mut t = T::noboot();
+    let end = start_fir_64_32(&mut t);
+    assert!(t.p.internal_dma_from(end / 2).is_some());
+    t.wn("FIRCTL1", 0);
+    assert_eq!(t.p.internal_dma_from(end / 2), None);
+    // nor the bus: the next run takes the time of its formula
+    let again = start_fir_64_32(&mut t);
+    t.run(again + PCLK_PS);
+    assert!(fir_done(&mut t));
+    assert_eq!(t.p.dma_stats().accelerator_wait_ps, 0);
+    let late = t.p.dma_stats().group[crate::dma_grp::M as usize].max_wait_ps;
+    assert!(late <= 3 * PCLK_PS, "{late} ps");
 }

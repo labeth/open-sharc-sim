@@ -103,6 +103,54 @@ fn uart_rx_overrun_parity_and_dma() {
 }
 
 // TRLC-LINKS: REQ-SIM-008
+#[test]
+fn uart_receive_dma_end_latches_in_the_dpi() {
+    // HWR 21-16, 21-17: UARTRXI is a DPI interrupt by default and is requested when a receive
+    // DMA is complete; 21-19: reading DPI_IRPTL clears it in DMA mode
+    let mut t = T::noboot();
+    route_uart(&mut t);
+    let bit_ps = 16 * 1_000_000_000_000u64 / 75_000_000;
+    t.wn("UART0LCR", 0x03);
+    t.wn("UART0MODE", 0);
+    t.wn("DPI_IMASK_RE", 1 << 2);
+    t.wn("RXI_UAC0", 0x9C000 & 0x7FFFF);
+    t.wn("RXM_UAC0", 1);
+    t.wn("RXC_UAC0", 2);
+    t.wn("UART0RXCTL", 1 | 2);
+    let ch = UartChar {
+        at: 0,
+        data: 0x55,
+        bits: 8,
+        framing_error: false,
+        bit_ps,
+        parity: None,
+        stop_bits: 1,
+    };
+    t.p.uart_rx(10, ch, &mut t.c);
+    assert!(!t.c.line[14]);
+    t.p.uart_rx(10, ch, &mut t.c);
+    assert!(t.c.line[14]);
+    assert_eq!(t.rn("DPI_IRPTL"), 1 << 2);
+    assert_eq!((t.rn("DPI_IRPTL"), t.c.line[14]), (0, false));
+}
+
+// TRLC-LINKS: REQ-SIM-008
+#[test]
+fn uart_request_reaches_dpii_when_unmasked_later() {
+    // UARTRXI is acknowledged in the UART, not in DPI_IRPTL (HWR 2-11): the request made
+    // before DPI_IMASK_RE unmasks DPI_INT_02 is still there afterwards
+    let mut t = T::noboot();
+    route_uart(&mut t);
+    t.wn("UART0TXCTL", 1);
+    t.wn("UART0IER", 2); // THR empty: requests at once (HWR 21-18)
+    assert!(!t.c.line[14]);
+    t.wn("DPI_IMASK_RE", 1 << 2);
+    assert_eq!((t.rn("DPI_IRPTL_SH"), t.c.line[14]), (1 << 2, true));
+    t.wn("DPI_IMASK_RE", 0);
+    assert_eq!((t.rn("DPI_IRPTL_SH"), t.c.line[14]), (0, false));
+}
+
+// TRLC-LINKS: REQ-SIM-008
 // TX finished (TEMT) requests once per completed transmission; rewriting UART0TXCTL on an
 // idle transmitter raises nothing (HWR 21-11, 21-19).
 #[test]
@@ -126,6 +174,38 @@ fn uart_temt_irq_only_after_a_character() {
     assert_eq!(t.rn("UART0IIR"), 1);
     t.wn("UART0TXCTL", 1);
     assert_eq!(t.rn("UART0IIR"), 1);
+}
+
+// TRLC-LINKS: REQ-SIM-008
+/// The characters sent since the last call.
+fn sent(t: &mut T) -> Vec<u16> {
+    let out = t.p.take_outputs().into_iter();
+    out.filter_map(|o| match o {
+        Output::Uart { ch, .. } => Some(ch.data),
+        _ => None,
+    })
+    .collect()
+}
+
+// TRLC-LINKS: REQ-SIM-008
+#[test]
+fn uart_transmit_dma_unpacks_two_characters_per_word() {
+    // HWR 21-8: 0x00CD00AB is transmitted as 0xAB, then 0xCD, in I/O and in DMA mode
+    let mut t = T::noboot();
+    route_uart(&mut t);
+    t.wn("UART0LCR", 0x80);
+    t.wn("UART0THR", 40);
+    t.wn("UART0LCR", 0x03);
+    t.wn("UART0MODE", 1); // UARTPACK
+    t.c.wr(0x9E000, 0x00CD_00AB);
+    t.c.wr(0x9E001, 0x0034_0012);
+    t.wn("TXI_UAC0", 0x9E000 & 0x7FFFF);
+    t.wn("TXM_UAC0", 1);
+    t.wn("TXC_UAC0", 2);
+    t.p.take_outputs();
+    t.wn("UART0TXCTL", 1 | 2);
+    t.run(1_000_000_000);
+    assert_eq!(sent(&mut t), [0xAB, 0xCD, 0x12, 0x34]);
 }
 
 // TRLC-LINKS: REQ-SIM-008
@@ -160,4 +240,25 @@ fn uart_tx_chain_starts_on_chain_pointer_write() {
     t.wn("TXCP_UAC0", 0x9E103 & 0x7FFFF);
     t.run(200_000_000);
     assert_eq!(n(&mut t), 1);
+}
+
+// TRLC-LINKS: REQ-SIM-008
+#[test]
+fn uart_transmitter_disabled_during_a_character() {
+    // disabling flushes the character (HWR 21-13); enabled again, the idle transmitter has no
+    // "transmitter empty" request of a character that was never sent
+    let mut t = T::noboot();
+    route_uart(&mut t);
+    t.wn("UART0LCR", 0x80);
+    t.wn("UART0THR", 40);
+    t.wn("UART0IER", 0);
+    t.wn("UART0LCR", 0x03);
+    t.wn("UART0TXCTL", 1);
+    t.wn("UART0IER", 1 << 3); // UARTTXFIE
+    t.wn("UART0THR", 0x41);
+    t.run(1_000_000);
+    t.wn("UART0TXCTL", 0);
+    t.wn("UART0TXCTL", 1);
+    t.run(1_000_000);
+    assert_eq!(t.rn("UART0IIR"), 1); // no interrupt
 }

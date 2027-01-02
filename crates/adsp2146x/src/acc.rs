@@ -4,7 +4,7 @@
 //! The accelerator in use is selected by PMCTL1.ACCSEL (00 FIR, 01 IIR, 10 FFT) and clocked
 //! unless PMCTL1.ACCOFF (HWR A-12). Channels are processed in TDM order from the TCB chain
 //! (CPFIR/CPIIR point at the last TCB word, FIRCTL2/IIRCTL2); after each channel window the
-//! input and output index fields of the TCB in memory are written back (HWR 7-41, 7-61).
+//! input and output index fields of the TCB in memory are written back (HWR 7-45, 7-69).
 //!
 //! FIR arithmetic (HWR 7-34..7-46): coefficients in memory order C[N-1]..C[0] are paired with
 //! the delay line oldest-first; four MACs take every fourth tap (MAC k: taps k, k+4, ...), each
@@ -14,23 +14,27 @@
 //! multiplication and addition is exact IEEE single precision rounded once with FIR_RND
 //! (sf.rs). Fixed point (FIR_FXD): 32 x 32 products accumulated in 80 bits, written as three
 //! words (LSW, MSW, 16-bit overflow). Decimation and interpolation per HWR 7-38.
-//! IIR arithmetic (HWR 7-50): transposed direct form II, per biquad
+//! IIR arithmetic (HWR 7-63): transposed direct form II, per biquad
 //! y = A0 x + D2, D2' = (A1 x + B1 y) + D1, D1' = A2 x + B2 y, 32- or 40-bit floating point.
-//! Timing: FIR (49 + 4N + W(N/4 + 2)) PCLK per channel (HWR 7-46), IIR (36 + 5BW) PCLK
-//! (38 in 40-bit mode, HWR 7-63); the outputs appear in memory at the end of that time.
+//! Timing in PCLK, per channel: FIR 49 + 4N + W(N/4 + 2), with a decimation ratio M also
+//! 7(W - 1)(M - 1) (HWR 7-50); IIR 36 + 5BW (38 in 40-bit mode, HWR 7-74), 7 less for all
+//! channels together, after a coefficient pass of 18 + 14B for an odd and 17 + 14B for an even
+//! number of biquads (both corrected by the HWR's published errata, DOC-1709). The outputs
+//! appear in memory at the end of that time.
 //! The FFT accelerator is not modelled yet: its use is reported.
 //!
 //! Interrupts: ACC0I (DMA status) is one request per completion event, latched once in IRPTL:
 //! at the end of each channel with FIR_CCINTR/IIR_CCINTR, and when all channels are done
 //! (HWR 7-47 "This interrupt is generated at the end of each channel ... when all the channels
 //! are complete"). The FIRDMASTAT/IIRDMASTAT bits stay sticky until read (ROC), but the request
-//! is not held until that read: application code that acknowledges ACC0I with RTI only (its
-//! handler sets a flag and never reads FIRDMASTAT) is known to run on hardware, while a request
-//! held until the read would re-enter the handler after every RTI and starve all lower
+//! is not held until that read. This was learnt from the maker's DSP firmware (3.80), run in the
+//! simulator, which does not work with a held request; it was not measured on a unit. A request
+//! held until the read would come again after every RTI and starve all lower
 //! priorities. ACC1I (MAC status) stays a level from the sticky MAC status: HWR 7-48 describes
-//! it as generated continuously until a later iteration clears it. UNVERIFIED on a unit beyond
-//! that observation.
+//! it as generated continuously until a later iteration clears it. Neither is verified on a
+//! unit.
 
+use crate::arb::Work;
 use crate::irq::src;
 use crate::regs::{Blk, RO};
 use crate::sf::{Flags, Fmt, Rnd, F32, F40};
@@ -233,7 +237,7 @@ fn param_width(n: &str) -> u32 {
 }
 
 /// FIR channel parameters from FIRCTL1 and the TCB's FIRCTL2.
-struct FirCfg {
+pub(crate) struct FirCfg {
     /// taps
     n: u32,
     /// window size
@@ -247,7 +251,7 @@ struct FirCfg {
 
 impl FirCfg {
     // TRLC-LINKS: REQ-SIM-008
-    fn new(ctl1: u32, ctl2: u32) -> FirCfg {
+    pub(crate) fn new(ctl1: u32, ctl2: u32) -> FirCfg {
         let ratio = ((ctl2 >> 25) & 7) + 1;
         let src = ctl2 >> 29 & 1 != 0;
         let up = ctl2 >> 30 & 1 != 0;
@@ -268,6 +272,41 @@ impl FirCfg {
     }
 
     // TRLC-LINKS: REQ-SIM-008
+    /// PCLK cycles of one channel (HWR 7-50).
+    pub(crate) fn cycles(&self) -> u64 {
+        let (n, w) = (self.n as u64, self.w as u64);
+        let skipped = w.saturating_sub(1) * (self.dec as u64 - 1);
+        49 + 4 * n + w * (n / 4 + 2) + 7 * skipped
+    }
+
+    // TRLC-LINKS: REQ-SIM-008
+    /// The inputs before the window that fill the delay line.
+    fn old_inputs(&self) -> u32 {
+        (self.n - 1).div_ceil(self.interp)
+    }
+
+    // TRLC-LINKS: REQ-SIM-008
+    /// The inputs that the window adds.
+    fn new_inputs(&self) -> u32 {
+        if self.interp > 1 {
+            self.w / self.interp
+        } else {
+            self.w * self.dec
+        }
+    }
+
+    // TRLC-LINKS: REQ-SIM-008
+    /// The time of one channel. The TCB, the coefficients and the delay line come at full speed at its
+    /// start (HWR 7-42, 7-50); then one input is fetched while an output is computed (7-34).
+    fn work(&self) -> Work {
+        let words = FIR_TCB.len() + (self.n + self.old_inputs()) as usize;
+        Work {
+            cycles: self.cycles(),
+            burst: (words, 49 + 4 * self.n as u64),
+        }
+    }
+
+    // TRLC-LINKS: REQ-SIM-008
     /// Stream position of the oldest tap of output `wi`.
     fn window_start(&self, wi: u32, base: i64) -> i64 {
         if self.interp > 1 {
@@ -276,6 +315,14 @@ impl FirCfg {
             (wi * self.dec) as i64
         }
     }
+}
+
+// TRLC-LINKS: REQ-SIM-008
+/// PCLK cycles of the coefficient pass of one IIR channel with `nb` biquads (HWR 7-74 as
+/// corrected by DOC-1709). The correction names no 40-bit case: there every word is read twice.
+pub(crate) fn iir_load_cycles(nb: u64, f40: bool) -> u64 {
+    let words = if f40 { 2 } else { 1 };
+    17 + nb % 2 + 14 * nb * words
 }
 
 /// The coefficients and input stream of one FIR window, from stream position `p0`.
@@ -473,24 +520,25 @@ impl Adsp2146x {
     // TRLC-LINKS: REQ-SIM-008
     /// Processes the next channel now and schedules its completion.
     fn acc_next(&mut self, link: &mut dyn CoreLink) {
-        let rd0 = self.arb.rd_cnt;
-        let cyc = match self.acc.running {
+        self.arb_job_begin();
+        let work = match self.acc.running {
             Unit::Fir => self.fir_channel(link),
             Unit::Iir => self.iir_channel(link),
             Unit::None => return,
         };
-        let at = self.now + self.pclk_ps(cyc);
-        // ACC in (group M) and ACC out (group N) words over the channel's run (table 3-29)
-        use crate::arb::{grp, Req};
-        let (rd, wr) = (self.arb.rd_cnt - rd0, self.acc.out.len() as u64);
-        self.arb_spread((Req::new(grp::M, 0), false, rd), (self.now, at), link);
-        self.arb_spread((Req::new(grp::N, 0), true, wr), (self.now, at), link);
+        let writes: Vec<u32> = self.acc.out.iter().map(|w| w.0).collect();
+        let at = self.arb_job(work, &writes, link);
         self.acc.ev = Some(self.sched.at(at, Ev::Acc));
     }
 
     // TRLC-LINKS: REQ-SIM-008
     pub(crate) fn acc_event(&mut self, link: &mut dyn CoreLink) {
         self.acc.ev = None;
+        let wait = self.arb_job_wait();
+        if wait > 0 {
+            self.acc.ev = Some(self.sched.at(self.now + wait, Ev::Acc));
+            return;
+        }
         // the channel's results reach memory
         for (a, v) in std::mem::take(&mut self.acc.out) {
             self.mem_wr32(a, v, link);
@@ -536,7 +584,7 @@ impl Adsp2146x {
     fn acc_round_done(&mut self, ctl: u32, coef_pass: bool, link: &mut dyn CoreLink) -> bool {
         self.acc.chan = 0;
         if coef_pass {
-            // coefficients of all channels loaded: loop back to the first channel (HWR 7-60)
+            // coefficients of all channels loaded: loop back to the first channel (HWR 7-69)
             self.acc.iir_pass = 1;
             return false;
         }
@@ -567,12 +615,18 @@ impl Adsp2146x {
     }
 
     // TRLC-LINKS: REQ-SIM-008
-    /// One FIR channel; returns its processing time in PCLK cycles.
-    fn fir_channel(&mut self, link: &mut dyn CoreLink) -> u64 {
+    /// One FIR channel; returns its processing time.
+    fn fir_channel(&mut self, link: &mut dyn CoreLink) -> Work {
         let (t, this_tcb) = self.acc_load_tcb(&FIR_TCB, link);
-        let f = FirCfg::new(self.fv(FCTL1), t[12]);
+        let mut f = FirCfg::new(self.fv(FCTL1), t[12]);
         if f.fixed && f.n > 1024 {
             self.unimpl("FIR fixed point with more than 1024 taps (not supported, HWR 7-44)");
+        }
+        if !f.w.is_multiple_of(f.interp) {
+            self.unimpl(
+                "FIR interpolation with a window that is no multiple of the ratio (HWR 7-41)",
+            );
+            f.w -= f.w % f.interp;
         }
         // coefficients (not circular)
         let coef = self.fir_coefs(&t, f.n, link);
@@ -596,11 +650,31 @@ impl Adsp2146x {
                 oi = out.next(oi);
             }
         }
+        self.fir_more_passes(&t, &f);
         self.acc_write_back(this_tcb, &t, (wb_ii, oi));
         self.fset(FII, wb_ii);
         self.fset(FOI, oi);
-        let (n, w) = (f.n as u64, f.w as u64);
-        49 + 4 * n + w * (n / 4 + 2)
+        f.work()
+    }
+
+    // TRLC-LINKS: REQ-SIM-008
+    /// Above 1024 taps: each further pass fills its delay line and goes through the window again, reads
+    /// the sums so far from the output buffer and writes the new ones there (HWR 7-33, fig. 7-5). Only
+    /// the final sums are computed here; the words of the passes compete with the other requesters.
+    fn fir_more_passes(&mut self, t: &[u32], f: &FirCfg) {
+        let ring = Ring::from_tcb(t[8], t[9], t[10]);
+        let sums = self.acc.out.clone();
+        for _ in 1..f.n.div_ceil(1024) {
+            let mut ii = nw(t[11]);
+            for _ in 1..f.new_inputs() {
+                self.arb.note_read(ii);
+                ii = ring.next(ii);
+            }
+            for &(addr, _) in &sums {
+                self.arb.note_read(addr);
+            }
+            self.acc.out.extend(&sums);
+        }
     }
 
     // TRLC-LINKS: REQ-SIM-008
@@ -618,7 +692,7 @@ impl Adsp2146x {
 
     // TRLC-LINKS: REQ-SIM-008
     /// The input samples, circular in [IB, IB + IC) (upsampled for interpolation), the
-    /// index the next window starts at (W, W x M or W / L samples later, HWR 7-41) and the
+    /// index the next window starts at (W, W x M or W / L samples later, HWR 7-45) and the
     /// stream position of the first window's oldest tap with interpolation.
     fn fir_input(
         &mut self,
@@ -628,11 +702,8 @@ impl Adsp2146x {
     ) -> (Vec<u32>, u32, i64) {
         let ring = Ring::from_tcb(t[8], t[9], t[10]);
         let mut ii = nw(t[11]);
-        let (k_old, n_new) = if f.interp > 1 {
-            ((f.n - 1).div_ceil(f.interp), f.w / f.interp)
-        } else {
-            (f.n - 1, f.w * f.dec)
-        };
+        let k_old = f.old_inputs();
+        let n_new = f.new_inputs();
         let mut s = Vec::with_capacity((k_old + n_new) as usize);
         let start_ii = ii;
         for _ in 0..k_old + n_new {
@@ -705,28 +776,38 @@ impl Adsp2146x {
     }
 
     // TRLC-LINKS: REQ-SIM-008
-    /// One IIR channel (coefficient pass or data pass); returns PCLK cycles.
-    fn iir_channel(&mut self, link: &mut dyn CoreLink) -> u64 {
+    /// One IIR channel (coefficient pass or data pass); returns its processing time.
+    fn iir_channel(&mut self, link: &mut dyn CoreLink) -> Work {
+        Work {
+            cycles: self.iir_pass(link),
+            burst: (0, 0),
+        }
+    }
+
+    // TRLC-LINKS: REQ-SIM-008
+    /// One pass of an IIR channel; returns PCLK cycles.
+    fn iir_pass(&mut self, link: &mut dyn CoreLink) -> u64 {
         let (t, this_tcb) = self.acc_load_tcb(&IIR_TCB, link);
         let f40 = self.iv(ICTL1) & IIR_40 != 0;
         let nb = (t[12] & 0xF) as usize + 1;
         let ch = self.acc.chan as usize;
         if self.acc.iir_pass == 0 {
             self.iir_load_coefs(&t, (ch, nb), link);
-            let wpv = if f40 { 2 } else { 1 };
-            return 14 * nb as u64 * wpv as u64 + 36;
+            return iir_load_cycles(nb as u64, f40);
         }
         let w = (t[12] >> 14) & 0x3FF;
         let (ii, oi) = self.iir_run(&t, (ch, w), link);
         self.acc_write_back(this_tcb, &t, (ii, oi));
         self.iset(III, ii);
         self.iset(IOI, oi);
-        (if f40 { 38 } else { 36 }) + 5 * nb as u64 * w as u64
+        let last = self.acc.chan == (self.iv(ICTL1) >> 1) & 0x1F;
+        let tcb = if f40 { 38 } else { 36 };
+        tcb + 5 * nb as u64 * w as u64 - if last { 7 } else { 0 }
     }
 
     // TRLC-LINKS: REQ-SIM-008
     /// Coefficient pass: A0, A1, B1, A2, B2, D2, D1 per biquad into the local memory of
-    /// channel `ch` (HWR 7-53).
+    /// channel `ch` (HWR 7-66).
     fn iir_load_coefs(&mut self, t: &[u32], (ch, nb): (usize, usize), link: &mut dyn CoreLink) {
         let mut p = ValPtr {
             a: t[3],
@@ -813,7 +894,7 @@ impl Adsp2146x {
     }
 
     // TRLC-LINKS: REQ-SIM-008
-    /// IIR_SS: the biquad states go back to the coefficient buffers (HWR 7-56).
+    /// IIR_SS: the biquad states go back to the coefficient buffers (HWR 7-68).
     fn iir_save_state(&mut self, link: &mut dyn CoreLink) {
         let f40 = self.iv(ICTL1) & IIR_40 != 0;
         let nch = self.acc.iir_state.len();
@@ -849,7 +930,7 @@ impl Adsp2146x {
             FDMASTAT | IDMASTAT => self.acc_dma_stat(id, link),
             FMACSTAT | IMACSTAT => {
                 let v = self.acc.mac_sticky;
-                // sticky; a read clears the bits the last MAC operations did not set (HWR 7-45)
+                // sticky; a read clears the bits the last MAC operations did not set (HWR 7-48)
                 self.acc.mac_sticky = self.acc.mac_last;
                 self.acc_irq(link);
                 v
@@ -928,12 +1009,21 @@ impl Adsp2146x {
     fn acc_ctl1_write(&mut self, unit: Unit, (old, v): (u32, u32), link: &mut dyn CoreLink) {
         if v & (EN | DMAEN) == EN | DMAEN && old & EN == 0 {
             self.acc_start(unit, link);
+        } else if v & DMAEN & !old != 0 && v & EN != 0 {
+            self.unimpl("FIR/IIR DMA enabled after the unit (docs/open-questions.md 59)");
         } else if v & EN == 0 && self.acc.running == unit {
-            self.acc.running = Unit::None;
-            self.acc.out.clear();
-            if let Some(e) = self.acc.ev.take() {
-                self.sched.cancel(e);
-            }
+            self.acc_stop();
+        }
+    }
+
+    // TRLC-LINKS: REQ-SIM-008
+    /// A stopped run writes nothing more (docs/open-questions.md, "FIR/IIR timing").
+    fn acc_stop(&mut self) {
+        self.acc.running = Unit::None;
+        self.acc.out.clear();
+        if let Some(e) = self.acc.ev.take() {
+            self.sched.cancel(e);
+            self.arb_job_stop();
         }
     }
 
@@ -943,6 +1033,7 @@ impl Adsp2146x {
         self.acc.ev = None;
         self.acc.out.clear();
         self.acc.mac_sticky = 0;
+        self.acc.mac_last = 0;
         self.acc.dma_sticky = 0;
     }
 }

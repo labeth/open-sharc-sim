@@ -26,6 +26,7 @@ mod acc;
 mod appb;
 mod arb;
 mod asrc;
+mod converter;
 mod dma;
 mod ep;
 mod fft;
@@ -51,6 +52,8 @@ mod tests_21489;
 #[cfg(test)]
 mod tests_acc;
 #[cfg(test)]
+mod tests_converter;
+#[cfg(test)]
 mod tests_lp;
 #[cfg(test)]
 mod tests_sport;
@@ -63,6 +66,7 @@ mod twi;
 mod uart;
 
 pub use arb::{grp as dma_grp, mem_block, BusStats, DmaStats, Req as DmaReq, CORE_EXT_ACCESSES};
+pub use converter::{ClockForm, Edge, FrameSync, Meeting};
 pub use ep::{AmiConfig, ExtBank, ExtKind};
 pub use idp::PdapPeer;
 pub use irq::{src as irq_src, VEC_P0};
@@ -270,6 +274,7 @@ pub(crate) enum Ev {
     Pwm(u8),
     Pdap,
     Dir,
+    SrcMute(u8),
 }
 
 // TRLC-LINKS: REQ-SIM-008
@@ -581,6 +586,7 @@ impl Adsp2146x {
         self.sched = Scheduler::new();
         self.r
             .reset(kind == ResetKind::PowerOn, kind == ResetKind::Running);
+        self.dma_reset();
         self.irq_reset(link);
         self.sys_reset(kind, link);
         self.sru_reset(link);
@@ -782,7 +788,9 @@ impl Adsp2146x {
             | Ev::Ddr2CalDone
             | Ev::SdramInit => self.timing_event(ev, link),
             Ev::EpDma(_) | Ev::Mtm | Ev::Lp(_) | Ev::Acc | Ev::Fft => self.dma_event(ev, link),
-            Ev::Sport(_) | Ev::Idp(_) | Ev::Dit | Ev::Pdap | Ev::Dir => self.audio_event(ev, link),
+            Ev::Sport(_) | Ev::Idp(_) | Ev::Dit | Ev::Pdap | Ev::Dir | Ev::SrcMute(_) => {
+                self.audio_event(ev, link)
+            }
         }
     }
 
@@ -827,7 +835,7 @@ impl Adsp2146x {
     }
 
     // TRLC-LINKS: REQ-SIM-008
-    /// SPORT, IDP/PDAP and S/PDIF events.
+    /// SPORT, IDP/PDAP, S/PDIF and ASRC events.
     fn audio_event(&mut self, ev: Ev, link: &mut dyn CoreLink) {
         match ev {
             Ev::Sport(n) => self.sport_event(n as usize, link),
@@ -835,6 +843,7 @@ impl Adsp2146x {
             Ev::Dit => self.dit_frame(link),
             Ev::Pdap => self.pdap_edge(link),
             Ev::Dir => self.dir_event(link),
+            Ev::SrcMute(k) => self.src_mute_event(k as usize, link),
             _ => unreachable!("not an audio event: {ev:?}"),
         }
     }

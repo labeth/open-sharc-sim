@@ -6,6 +6,7 @@ use crate::{Adsp2146x, Chip, Config, ExtBank, ResetKind};
 
 const IVT_NW_21489: u32 = Chip::Adsp21489.spec().mem.ivt_ram_nw;
 
+// TRLC-LINKS: REQ-SIM-008
 fn chip(boot_cfg: u8) -> T {
     let mut t = T {
         p: Adsp2146x::for_chip(
@@ -21,6 +22,7 @@ fn chip(boot_cfg: u8) -> T {
     t
 }
 
+// TRLC-LINKS: REQ-SIM-008
 fn arm(t: &mut T) {
     // HWR refresh example, 4-37..4-38; same public sequence as sharc-ldr's boot kernel.
     t.wr(0x1801, 0xF1);
@@ -28,6 +30,7 @@ fn arm(t: &mut T) {
     t.wr(0x1800, 0x2A05_6362);
 }
 
+// TRLC-LINKS: REQ-SIM-008
 #[test]
 fn variant_reset_and_register_ownership() {
     let mut t = chip(3);
@@ -52,6 +55,7 @@ fn variant_reset_and_register_ownership() {
     assert_eq!((t.rd(0x1812), T::noboot().p.reg_addr("SDCTL")), (0, None));
 }
 
+// TRLC-LINKS: REQ-SIM-008
 #[test]
 fn initialization_requires_a_dummy_access_and_progresses_with_time_not_polls() {
     let mut t = chip(3);
@@ -87,6 +91,7 @@ fn initialization_requires_a_dummy_access_and_progresses_with_time_not_polls() {
     assert!(!t.p.ext_access(0x200000, false, &mut t.c));
 }
 
+// TRLC-LINKS: REQ-SIM-008
 #[test]
 fn running_reset_keeps_pending_and_completed_initialization_soft_reset_cancels() {
     let mut t = chip(3);
@@ -112,6 +117,7 @@ fn running_reset_keeps_pending_and_completed_initialization_soft_reset_cancels()
     assert!(!t.p.sdram_ready());
 }
 
+// TRLC-LINKS: REQ-SIM-008
 #[test]
 fn all_documented_sdram_clock_ratios() {
     let mut t = chip(3);
@@ -121,6 +127,7 @@ fn all_documented_sdram_clock_ratios() {
     }
 }
 
+// TRLC-LINKS: REQ-SIM-008
 #[test]
 fn wrong_bank_disabled_port_and_invalid_width_do_not_start_initialization() {
     let mut t = chip(3);
@@ -137,6 +144,7 @@ fn wrong_bank_disabled_port_and_invalid_width_do_not_start_initialization() {
     assert!(!t.p.sdram_ready());
 }
 
+// TRLC-LINKS: REQ-SIM-015
 #[test]
 fn spi_slave_boot_presets_and_transfer_use_21489_ivt() {
     let mut t = chip(0);
@@ -157,6 +165,7 @@ fn spi_slave_boot_presets_and_transfer_use_21489_ivt() {
     assert!(t.p.reg_addr("LCTL0").is_none());
 }
 
+// TRLC-LINKS: REQ-SIM-008
 /// What the chip reports when register `addr` is read.
 fn report_of_read(t: &mut T, addr: u32) -> String {
     t.p.take_log();

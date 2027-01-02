@@ -69,6 +69,17 @@ impl Adsp2146x {
     }
 
     // TRLC-LINKS: REQ-SIM-008
+    /// No channel runs after a reset: the next enable loads its first TCB again.
+    pub(crate) fn dma_reset(&mut self) {
+        for d in &mut self.dma {
+            d.active = false;
+            d.chen = false;
+            d.busy_until = 0;
+            d.ready_at = 0;
+        }
+    }
+
+    // TRLC-LINKS: REQ-SIM-008
     pub(crate) fn dma_new(&mut self, ch: DmaCh) -> usize {
         self.dma.push(ch);
         self.dma.len() - 1
@@ -104,7 +115,7 @@ impl Adsp2146x {
 
     // TRLC-LINKS: REQ-SIM-008
     pub(crate) fn mem_rd32(&mut self, addr: u32, link: &mut dyn CoreLink) -> u32 {
-        self.arb.rd_cnt += 1;
+        self.arb.note_read(addr);
         match link.dma_read(addr, DmaWidth::W32) {
             Some(v) => v as u32,
             None => {

@@ -304,7 +304,7 @@ impl Adsp2146x {
         }
         if self.uart.thr.is_none() {
             let (w, f) = self.dma_get(ch, link);
-            self.uart.thr = Some(w & 0x3_FFFF);
+            self.uart.thr = Some(w & self.uart_thr_mask());
             if f & dma::IRQ != 0 {
                 // transmit DMA complete: UART0TXI (HWR 21-17)
                 self.irq_pulse(src::UART0TX, link);
@@ -453,6 +453,7 @@ impl Adsp2146x {
             let f = self.dma_put(ch, w, link);
             if f & dma::IRQ != 0 {
                 self.irq_pulse(src::UART0RX, link);
+                self.dpi_irq_latch(DPI_INT_UART0_RX, link);
             }
         } else {
             if self.uart.lsr & DR != 0 {
@@ -562,14 +563,20 @@ impl Adsp2146x {
     }
 
     // TRLC-LINKS: REQ-SIM-008
-    /// THR: overwrites an unsent character (HWR 21-13).
-    fn uart_thr_write(&mut self, v: u32, link: &mut dyn CoreLink) {
-        let m = if self.ur(MODE) & PACK != 0 {
+    /// The bits of a transmit word: one character with its 9th bit, or two with packing, in
+    /// bits 8-0 and 24-16 (HWR 21-11 figure 21-3), from the core and by DMA (21-8).
+    fn uart_thr_mask(&self) -> u32 {
+        if self.ur(MODE) & PACK != 0 {
             0x01FF_01FF
         } else {
             0x1FF
-        };
-        self.uart.thr = Some(v & m);
+        }
+    }
+
+    // TRLC-LINKS: REQ-SIM-008
+    /// THR: overwrites an unsent character (HWR 21-13).
+    fn uart_thr_write(&mut self, v: u32, link: &mut dyn CoreLink) {
+        self.uart.thr = Some(v & self.uart_thr_mask());
         self.uart.thre_irq = false;
         self.uart.temt_irq = false;
         self.uart_tx_kick(link);
@@ -671,6 +678,8 @@ impl Adsp2146x {
         self.uart.thr = None;
         self.uart.tx_hi = None;
         self.uart.tsr = None;
+        // the character given up was not sent: no TEMT request for it
+        self.uart.tx_was_busy = false;
         if let Some(e) = self.uart.ev.take() {
             self.sched.cancel(e);
         }

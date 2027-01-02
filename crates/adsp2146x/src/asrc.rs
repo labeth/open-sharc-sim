@@ -21,7 +21,8 @@
 
 use crate::regs::{Blk, RO};
 use crate::sru::{dest, sig};
-use crate::{Adsp2146x, CoreLink, Port};
+use crate::{Adsp2146x, CoreLink, Ev, Port};
+use sim_core::sched::EventId;
 use sim_core::Ps;
 use std::collections::VecDeque;
 
@@ -50,6 +51,9 @@ struct Src {
     in_period: f64,
     enabled_at: Ps,
     out_period: f64,
+    /// the end of the start-up mute
+    #[cfg_attr(feature = "snapshot", serde(default))]
+    mute_ev: Option<EventId>,
 }
 
 #[derive(Clone, Default)]
@@ -270,10 +274,11 @@ impl Adsp2146x {
                     6 => 18,
                     _ => 16,
                 };
-                (
-                    sext(word(half - n, n), n as u32) << (24 - n),
-                    sext(word(fb - n, n), n as u32) << (24 - n),
-                )
+                let channel = |from: usize, to: usize| {
+                    let w = crate::idp::right_justified(bits, (from, to), n);
+                    sext(w, n as u32) << (24 - n)
+                };
+                (channel(0, half), channel(half, fb))
             }
         };
         (l as f64 / 8_388_608.0, r as f64 / 8_388_608.0)
@@ -480,9 +485,39 @@ impl Adsp2146x {
 
     // TRLC-LINKS: REQ-SIM-008
     fn src_mute_irq(&mut self, k: usize, link: &mut dyn CoreLink) {
-        let m = self.asrc.src[k].mute_out;
+        let m = self.asrc.src[k].enabled && self.src_mute_out_at(k, self.now);
         // MUTE_OUT drives DAI_INT_18+x (table 2-2)
         self.dai_irq_event(18 + k as u32, m, link);
+    }
+
+    // TRLC-LINKS: REQ-SIM-008, REQ-SIM-011
+    /// The input clock of every SRC still in its start-up mute may have changed: MUTE_OUT and
+    /// its interrupt end 4096 input frames after enabling (HWR 13-17).
+    pub(crate) fn src_mute_reclock(&mut self) {
+        for k in 0..4 {
+            if let Some(e) = self.asrc.src[k].mute_ev.take() {
+                self.sched.cancel(e);
+            }
+            if !self.asrc.src[k].enabled || !self.src_mute_out_at(k, self.now) {
+                continue;
+            }
+            if let Some((_, per)) = self.src_in_timing(k) {
+                let x = &mut self.asrc.src[k];
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "whole and positive: 4096 periods of a running input clock, far below 2^53 ps"
+                )]
+                let end = x.enabled_at + (4096.0 * per).ceil() as Ps;
+                x.mute_ev = Some(self.sched.at(end, Ev::SrcMute(k as u8)));
+            }
+        }
+    }
+
+    // TRLC-LINKS: REQ-SIM-008
+    pub(crate) fn src_mute_event(&mut self, k: usize, link: &mut dyn CoreLink) {
+        self.asrc.src[k].mute_ev = None;
+        self.src_mute_irq(k, link);
     }
 
     // TRLC-LINKS: REQ-SIM-008
@@ -545,6 +580,7 @@ impl Adsp2146x {
                 let en_bit = 1 << (15 + 16 * j);
                 self.src_enable_write(first + j, (old & en_bit != 0, v & en_bit != 0), link);
             }
+            self.src_mute_reclock();
             self.sport_reclock(link);
         }
         true

@@ -156,14 +156,14 @@ enum Mode {
 /// Frame timing: frame f starts at origin + f x num / den ps.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "snapshot", derive(serde::Serialize, serde::Deserialize))]
-struct Timing {
+pub(crate) struct Timing {
     /// may precede time zero (I2S master: the canonical frame starts half a frame early)
     origin: i128,
     num: u128,
     den: u128,
-    frame_bits: u32,
+    pub(crate) frame_bits: u32,
     /// first time the SPORT acts (enable + 3 SCLK)
-    start: Ps,
+    pub(crate) start: Ps,
 }
 
 impl Timing {
@@ -171,6 +171,26 @@ impl Timing {
     fn at(&self, frame: u64, bit: u64) -> Ps {
         let b = frame as u128 * self.frame_bits as u128 + bit as u128;
         (self.origin + (b * self.num / (self.den * self.frame_bits as u128)) as i128).max(0) as Ps
+    }
+
+    // TRLC-LINKS: REQ-SIM-112
+    /// The number in its frame of the first bit that starts at `at` or later.
+    pub(crate) fn next_bit(&self, at: Ps) -> u32 {
+        let fb = self.frame_bits as i128;
+        let (num, den) = (self.num as i128, self.den as i128);
+        let bits = (at as i128 - self.origin) * den * fb;
+        let bit = (bits.div_euclid(num) + i128::from(bits.rem_euclid(num) != 0)).rem_euclid(fb);
+        u32::try_from(bit).unwrap_or(0)
+    }
+
+    // TRLC-LINKS: REQ-SIM-112
+    /// The same frames, `bits` bits later (or earlier).
+    fn later(self, bits: i128) -> Self {
+        let bit = self.num as i128 * bits / (self.den as i128 * self.frame_bits as i128);
+        Timing {
+            origin: self.origin + bit,
+            ..self
+        }
     }
 }
 
@@ -194,8 +214,26 @@ struct Chan {
     last_word_out: bool,
     /// transmit: bus completion time of the newest DMA word in `q` (0: written by the core)
     fill_ready: Ps,
-    /// receive: bus completion times of the two newest DMA writes (FIFO depth, HWR 11-41)
+    /// receive: bus completion times of the two newest DMA writes (FIFO depth, HWR 11-45)
     rx_ready: [Ps; 2],
+}
+
+impl Chan {
+    // TRLC-LINKS: REQ-SIM-008
+    /// Disabling the channel flushes its buffers and clears the error status (HWR 11-45,
+    /// 11-46): nothing of the old transfer, also no word half and no awaited last word, goes
+    /// into the next one.
+    fn flush(&mut self) {
+        self.q.clear();
+        self.shifting = false;
+        self.derr = false;
+        self.pack_hi = None;
+        self.pack_lo = None;
+        self.etd_pending = false;
+        self.etd_armed = false;
+        self.last_word_out = false;
+        self.fill_ready = 0;
+    }
 }
 
 #[derive(Clone, Default)]
@@ -212,12 +250,18 @@ pub(crate) struct SportState {
     tx_frame: u64,
     tx_bits: [[Vec<bool>; 2]; 2],
     tx_active: [bool; 2],
+    /// slots per transmit frame
+    #[cfg_attr(feature = "snapshot", serde(default))]
+    tx_slots: u32,
     /// received wire bits of frames `rx_frame` and `rx_frame + 1`, per channel
     rx_frame: u64,
     rx_bits: [[Vec<bool>; 2]; 2],
     /// the current frame was skipped (data-dependent frame sync without data)
     skip: bool,
     warned_clock: bool,
+    /// bits by which the frames start after those of the clock's owner: by polarity, and by a start
+    /// within an active frame sync
+    skew: [u32; 2],
 }
 
 /// A frame-level receive cache per DAI pin, so one device frame feeds several SPORTs.
@@ -226,6 +270,7 @@ pub(crate) struct SportState {
 pub(crate) struct AudioPins {
     ext_clock: [Option<ExtAudioClock>; 21],
     rx_cache: Vec<(u8, Ps, Vec<bool>)>,
+    pub(crate) wires: crate::converter::Wires,
 }
 
 // TRLC-LINKS: REQ-SIM-008
@@ -444,6 +489,18 @@ impl Adsp2146x {
     fn sv(&self, n: usize, id: u16) -> u32 {
         self.r.v(self.sport[n].reg[id as usize])
     }
+    // TRLC-LINKS: REQ-SIM-112
+    /// SPCTL and SPCTLN of SPORT `n`.
+    pub(crate) fn sport_ctl(&self, n: usize) -> (u32, u32) {
+        (self.sv(n, SPCTL), self.sv(n, SPCTLN))
+    }
+
+    // TRLC-LINKS: REQ-SIM-112
+    /// Bits by which the frames of SPORT `n` start after those of its clock's owner.
+    pub(crate) fn sport_skew(&self, n: usize) -> u32 {
+        self.sport[n].skew.iter().sum()
+    }
+
     // TRLC-LINKS: REQ-SIM-008
     fn sset(&mut self, n: usize, id: u16, v: u32) {
         let i = self.sport[n].reg[id as usize];
@@ -620,22 +677,45 @@ impl Adsp2146x {
     /// I2S (word select low = left) and for active-low frame syncs (LFS in standard and
     /// multichannel mode).
     fn slave_timing(&mut self, n: usize, sclk: Sclk) -> Option<Timing> {
-        let ctl = self.sv(n, SPCTL);
-        let mode = self.sport[n].mode;
         let s = self.sru_trace(dest::SP_FS + n as u16);
-        let active_low = matches!(mode, Mode::Std | Mode::Tdm) && ctl & LFS != 0;
-        let falling = mode == Mode::I2s || active_low;
+        let falling = self.starts_on_falling(n);
         let (origin, pnum, pden) = self.audio_src_frame(s, falling)?;
         // frame bits from the two periods
         let (bnum, bden) = (sclk.num, sclk.den);
         let fb = ((pnum * bden * 2 + bnum * pden) / (2 * bnum * pden)) as u32;
-        Some(Timing {
+        let t = Timing {
             origin: origin as i128,
             num: pnum,
             den: pden,
             frame_bits: fb.max(1),
             start: sclk.start,
-        })
+        };
+        Some(t.later(i128::from(self.polarity_skew(n, falling))))
+    }
+
+    // TRLC-LINKS: REQ-SIM-008, REQ-SIM-011
+    /// The frame-sync edge on which slave SPORT `n` starts its frame is the falling one.
+    fn starts_on_falling(&self, n: usize) -> bool {
+        let mode = self.sport[n].mode;
+        let active_low = matches!(mode, Mode::Std | Mode::Tdm) && self.sv(n, SPCTL) & LFS != 0;
+        mode == Mode::I2s || active_low
+    }
+
+    // TRLC-LINKS: REQ-SIM-112
+    /// The timing `t` of SPORT `n` with what its clock's owner does otherwise than it expects.
+    fn skewed(&mut self, n: usize, t: Timing) -> Timing {
+        self.sport[n].skew = [0; 2];
+        if self.sport_master_fs(n) {
+            return t;
+        }
+        let falling = self.starts_on_falling(n);
+        let level = if self.sport[n].mode == Mode::Tdm {
+            self.level_start(n, &t, falling)
+        } else {
+            0
+        };
+        self.sport[n].skew = [self.polarity_skew(n, falling), level];
+        t.later(i128::from(level))
     }
 
     // TRLC-LINKS: REQ-SIM-008
@@ -685,7 +765,7 @@ impl Adsp2146x {
             let cur = self.sport[n].timing;
             let new = self.sport_resolve(n);
             let same = match (cur, new) {
-                (Some(a), Some(b)) => same_timing(&a, &b),
+                (Some(a), Some(b)) => same_timing(&a.later(-i128::from(self.sport[n].skew[1])), &b),
                 (None, None) => true,
                 _ => false,
             };
@@ -755,6 +835,7 @@ impl Adsp2146x {
         if let Some(e) = self.sport[n].ev.take() {
             self.sched.cancel(e);
         }
+        self.sport_cut_frame(n, link);
         self.sport[n].mode = self.sport_mode(n);
         self.sport[n].timing = None;
         self.sport_pben(n, link);
@@ -765,15 +846,38 @@ impl Adsp2146x {
             self.warn_no_clock(n);
             return;
         };
+        let t = self.skewed(n, t);
+        self.check_wires(n);
         self.check_receive_master(n);
         self.check_frame_length(n, &t, link);
         self.sport[n].timing = Some(t);
         self.sport_start_frames(n, &t);
         self.sport_schedule_next(n);
-        // the S/PDIF transmitter and IDP channels may be clocked by this SPORT
+        // the S/PDIF transmitter, IDP channels and ASRC may be clocked by this SPORT
         self.dit_restart();
         self.idp_restart(link);
+        self.src_mute_reclock();
         self.restart_followers(n, t.start, link);
+    }
+
+    // TRLC-LINKS: REQ-SIM-008, REQ-SIM-011
+    /// A transmitter stops within a frame: the board gets the bits that have been on the pins.
+    fn sport_cut_frame(&mut self, n: usize, link: &mut dyn CoreLink) {
+        let Some(t) = self.sport[n].timing else {
+            return;
+        };
+        let now = self.now;
+        let s = &mut self.sport[n];
+        let f = s.tx_frame;
+        let sent = (0..t.frame_bits as usize)
+            .take_while(|&k| t.at(f, k as u64 + 1) <= now)
+            .count();
+        for bits in &mut s.tx_bits[0] {
+            bits.iter_mut().skip(sent).for_each(|b| *b = false);
+        }
+        if sent > 0 {
+            self.sport_deliver(n, f, link);
+        }
     }
 
     // TRLC-LINKS: REQ-SIM-008, REQ-SIM-012
@@ -846,6 +950,7 @@ impl Adsp2146x {
         if !self.sport_master_fs(n) && t.at(f0, 0) < t.start {
             f0 += 1;
         }
+        let slots = self.nslots(n).max(1);
         let s = &mut self.sport[n];
         s.cur = (f0, 0);
         s.tx_frame = f0;
@@ -856,6 +961,7 @@ impl Adsp2146x {
             s.ch[c].started = false;
         }
         s.tx_active = [false; 2];
+        s.tx_slots = slots;
     }
 
     // TRLC-LINKS: REQ-SIM-008
@@ -1057,7 +1163,7 @@ impl Adsp2146x {
     fn sport_deliver(&mut self, n: usize, f: u64, link: &mut dyn CoreLink) {
         let t = self.sport[n].timing.unwrap();
         let at = t.at(f, 0);
-        let ns = self.nslots(n).max(1);
+        let ns = self.sport[n].tx_slots.max(1);
         let slot_bits = slot_bits_of(t.frame_bits as usize, ns as usize) as u32;
         for c in 0..2 {
             if !self.sport[n].tx_active[c] {
@@ -1066,21 +1172,29 @@ impl Adsp2146x {
             let bits = self.sport[n].tx_bits[0][c].clone();
             let s = if c == 0 { sig::SP_DA } else { sig::SP_DB } + n as u16;
             self.asrc_from_sport(s, at, &bits);
-            let frame = bits_to_frame(&bits, at, slot_bits);
-            self.drive_pins(s, &frame, link);
+            self.drive_pins((n, s), (at, &bits, slot_bits), link);
         }
         self.sport[n].tx_active = [false; 2];
     }
 
     // TRLC-LINKS: REQ-SIM-008
-    /// Hand `frame` to the peer of every DAI pin whose buffer signal `s` drives.
-    fn drive_pins(&mut self, s: u16, frame: &AudioFrame, link: &mut dyn CoreLink) {
+    /// Hand the frame of SPORT `n` (start, wire bits, bits per slot) to the peer of every DAI pin whose
+    /// buffer signal `s` drives, as that peer takes it.
+    fn drive_pins(
+        &mut self,
+        (n, s): (usize, u16),
+        (at, bits, slot_bits): (Ps, &[bool], u32),
+        link: &mut dyn CoreLink,
+    ) {
         for pin in 1..=20u8 {
             if self.sru_pin_source(Port::Dai, pin as u16) != Some(s) {
                 continue;
             }
+            let Some((at, bits)) = self.as_taken((n, pin), at, bits) else {
+                continue;
+            };
             if let Some(p) = link.audio_peer(pin) {
-                p.tx(pin, frame);
+                p.tx(pin, &bits_to_frame(&bits, at, slot_bits));
             }
         }
     }
@@ -1145,17 +1259,41 @@ impl Adsp2146x {
     }
 
     // TRLC-LINKS: REQ-SIM-008
-    /// A receive frame from the device on DAI pin `pin` (one device frame feeds several
-    /// SPORTs through the cache), or the pin's level.
+    /// What SPORT `r.n` reads on DAI pin `pin` in a frame.
     fn pin_rx_bits(&mut self, r: RxFrame, pin: u8, link: &mut dyn CoreLink) -> Vec<bool> {
+        let step = self.step(r.n, pin);
+        if step.plain() {
+            return self.device_bits(r, pin, link);
+        }
+        let frame = self.bits_long(r.n, u32::try_from(r.fb).unwrap_or(u32::MAX));
+        let at = r.at.saturating_sub(self.bits_long(r.n, step.skew));
+        let before = self.device_bits_seen(at.saturating_sub(frame), pin, r.fb);
+        let now = self.device_bits(RxFrame { at, ..r }, pin, link);
+        let after = if step.needs_next() {
+            let at = at + frame;
+            self.device_bits(RxFrame { at, ..r }, pin, link)
+        } else {
+            Vec::new()
+        };
+        step.read(r.at, [&before.unwrap_or_default(), &now, &after])
+    }
+
+    // TRLC-LINKS: REQ-SIM-008
+    /// The bits of the frame at `at` that the device on DAI pin `pin` was already asked for. Two sums of
+    /// periods for the same frame may differ by the rounding.
+    fn device_bits_seen(&self, at: Ps, pin: u8, fb: usize) -> Option<Vec<bool>> {
+        let seen =
+            |e: &&(u8, Ps, Vec<bool>)| e.0 == pin && e.1.abs_diff(at) <= 4 && e.2.len() == fb;
+        Some(self.audio.rx_cache.iter().find(seen)?.2.clone())
+    }
+
+    // TRLC-LINKS: REQ-SIM-008
+    /// A frame from the device on DAI pin `pin` (one device frame feeds several SPORTs through the
+    /// cache), or the pin's level.
+    fn device_bits(&mut self, r: RxFrame, pin: u8, link: &mut dyn CoreLink) -> Vec<bool> {
         let (at, fb) = (r.at, r.fb);
-        let cached = self
-            .audio
-            .rx_cache
-            .iter()
-            .find(|e| e.0 == pin && e.1 == at && e.2.len() == fb);
-        if let Some(b) = cached {
-            return b.2.clone();
+        if let Some(bits) = self.device_bits_seen(at, pin, fb) {
+            return bits;
         }
         let slot_bits = slot_bits_of(fb, self.nslots(r.n).max(1) as usize);
         let nslot = fb.div_ceil(slot_bits);
@@ -1265,7 +1403,7 @@ impl Adsp2146x {
         let w = match self.next_tx_word(n, c) {
             Some(w) => w,
             None => {
-                // underflow: the previous value is transmitted, DERR (HWR 11-41)
+                // underflow: the previous value is transmitted, DERR (HWR 11-47)
                 self.sport_derr(n, c, link);
                 self.sport[n].ch[c].last_tx
             }
@@ -1281,7 +1419,7 @@ impl Adsp2146x {
 
     // TRLC-LINKS: REQ-SIM-008
     /// The next queued transmit word into the shifter; None when the only queued word is a
-    /// DMA word still on the bus (underflow, HWR 11-41, 3-38) or none is queued.
+    /// DMA word still on the bus (underflow, HWR 11-47, 3-38) or none is queued.
     fn next_tx_word(&mut self, n: usize, c: usize) -> Option<u32> {
         let x = &self.sport[n].ch[c];
         if x.q.len() == 1 && x.fill_ready > self.now {
@@ -1456,7 +1594,7 @@ impl Adsp2146x {
         }
         let ch = &mut self.sport[n].ch[c];
         if ch.q.len() >= 2 {
-            // the third word overwrites the second (HWR 11-41)
+            // the third word overwrites the second (HWR 11-45)
             ch.q[1] = v;
             self.sport_derr(n, c, link);
         } else {
@@ -1823,8 +1961,7 @@ impl Adsp2146x {
             }
             ctl &= !spen;
             m &= !mce;
-            self.sport[n].ch[c].derr = false;
-            self.sport[n].ch[c].q.clear();
+            self.sport[n].ch[c].flush();
         }
         self.sset(n, SPCTL, ctl);
         self.sset(n, SPMCTL, m);
@@ -1887,12 +2024,7 @@ impl Adsp2146x {
             let was = old_ctl & spen != 0 || old_m & mce != 0;
             let now = ctl & spen != 0 || m & mce != 0;
             if was && !now {
-                let x = &mut self.sport[n].ch[c];
-                x.q.clear();
-                x.shifting = false;
-                x.derr = false;
-                x.pack_hi = None;
-                x.pack_lo = None;
+                self.sport[n].ch[c].flush();
             }
         }
     }
@@ -1932,6 +2064,7 @@ impl Adsp2146x {
             s.timing = None;
             s.ev = None;
             s.warned_clock = false;
+            s.skew = [0; 2];
             for c in 0..2 {
                 let dma = s.ch[c].dma;
                 s.ch[c] = Chan {
@@ -1941,6 +2074,7 @@ impl Adsp2146x {
             }
         }
         self.audio.rx_cache.clear();
+        self.wires_reset();
     }
 }
 

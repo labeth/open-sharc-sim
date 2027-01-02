@@ -544,13 +544,24 @@ impl Adsp2146x {
         self.sru_set(sig::TWI_CLK_PBEN, v & SCLOVR != 0, link);
         if v & MEN != 0 && old & MEN == 0 && self.twi.phase == Phase::Idle {
             self.twi_start_master(link);
-        } else if v & MEN == 0 && self.twi.phase != Phase::Idle {
-            self.info("TWIMEN cleared during a transfer: aborted");
-            self.twi.phase = Phase::Idle;
-            if let Some(e) = self.twi.ev.take() {
-                self.sched.cancel(e);
-            }
+        } else if v & MEN == 0 && (self.twi.phase != Phase::Idle || self.twi.rs_pending) {
+            self.twi_abort();
         }
+    }
+
+    // TRLC-LINKS: REQ-SIM-008
+    /// TWIMEN cleared during a transfer: it is aborted, the master logic is reset and the
+    /// lines are released (HWR A-248), so no transfer is in progress (A-251) and the bus is
+    /// free (A-252). The write-1-to-clear status bits stay.
+    fn twi_abort(&mut self) {
+        self.info("TWIMEN cleared during a transfer: aborted");
+        self.twi.phase = Phase::Idle;
+        self.twi.rs_pending = false;
+        if let Some(e) = self.twi.ev.take() {
+            self.sched.cancel(e);
+        }
+        let st = self.twv(MSTAT) & !(MPROG | BUSY);
+        self.twset(MSTAT, st);
     }
 
     // TRLC-LINKS: REQ-SIM-008

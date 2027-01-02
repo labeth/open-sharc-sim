@@ -2,7 +2,7 @@
 //! SPORT tests: protocols, DMA, interrupts, errors, frame-level board exchange.
 
 use crate::tests::T;
-use crate::{word_at, AudioPeer, ExtAudioClock};
+use crate::{word_at, AudioPeer, ExtAudioClock, ResetKind};
 use sim_core::signal::AudioFrame;
 use sim_core::Ps;
 use std::cell::RefCell;
@@ -96,6 +96,142 @@ fn sport_i2s_master_tx_dma_frames() {
     let st = t.p.dma_stats();
     assert_eq!(st.group[crate::dma_grp::A as usize].grants, 8);
     assert_eq!(st.sport_tx_late, 0);
+}
+
+// TRLC-LINKS: REQ-SIM-011, REQ-SIM-050
+#[test]
+fn sport_disabled_after_its_last_word() {
+    // SPORT0 as an I2S master (32 SCLK per half, SCLK = PCLK/8) with the interrupt after the
+    // last bit of the last word (ETDINTEN, HWR 11-54): a program that clears SPEN on this
+    // interrupt, before the next frame sync, has sent all its words
+    let mut t = T::noboot();
+    field(&mut t, 0x2460, ((0, 7), 0x14));
+    field(&mut t, 0x2478, ((0, 6), 0x0A));
+    let frames = recorder(&mut t, 1);
+    for i in 0..3 {
+        t.c.wr(0x9A000 + i, 0x11_1111 * (i + 1));
+    }
+    t.wn("IISP0A", 0x9A000);
+    t.wn("IMSP0A", 1);
+    t.wn("CSP0A", 3);
+    t.wn("DIV0", (31 << 16) | (1 << 1));
+    let ctl = (1 << 11) | (1 << 10) | (23 << 4) | 1 | (1 << 25) | (1 << 15);
+    t.wn("SPCTL0", ctl | (1 << 18));
+    // frame 0 = [idle, w0], frame 1 = [w1, w2]: w2 ends 7 SCLK before the frame does; one SCLK
+    // is 8 PCLK at 75 MHz
+    let sclk = 8 * 1_000_000_000_000u64 / 75_000_000;
+    while frames.borrow().is_empty() {
+        t.run(1000);
+    }
+    t.run(59 * sclk);
+    assert_eq!(frames.borrow().len(), 1);
+    t.wn("SPCTL0", 0);
+    t.run(100_000_000);
+    let f = frames.borrow();
+    assert_eq!(f.len(), 2);
+    assert_eq!(f[1].slots.len(), 2);
+    let words = (word_at(&f[1], 1, 24), word_at(&f[1], 33, 24));
+    assert_eq!(words, (0x22_2222, 0x33_3333));
+}
+
+// TRLC-LINKS: REQ-SIM-011, REQ-SIM-050
+#[test]
+fn sport_disabled_within_a_word() {
+    // the bits not yet shifted out never reach the pin
+    let mut t = T::noboot();
+    field(&mut t, 0x2460, ((0, 7), 0x14));
+    field(&mut t, 0x2478, ((0, 6), 0x0A));
+    let frames = recorder(&mut t, 1);
+    t.wn("DIV0", (31 << 16) | (1 << 1));
+    let a = t.p.reg_addr("TXSP0A").unwrap();
+    let ctl = (1 << 11) | (1 << 10) | (23 << 4) | 1 | (1 << 25) | (1 << 15);
+    t.wn("SPCTL0", ctl);
+    t.wr(a, 0xFF_FFFF);
+    t.wr(a, 0xFF_FFFF);
+    let sclk = 8 * 1_000_000_000_000u64 / 75_000_000;
+    while frames.borrow().is_empty() {
+        t.run(1000);
+    }
+    t.run(12 * sclk);
+    t.wn("SPCTL0", 0);
+    let f = frames.borrow();
+    let w = word_at(&f[1], 1, 24);
+    assert!(
+        w.leading_ones() == 0 && w.count_ones() <= 12 && w >> 14 == 0x3FF,
+        "{w:#x}"
+    );
+}
+
+// TRLC-LINKS: REQ-SIM-008
+/// SPORT0 A sends two buffers of eight words in a chain, for ever: the first four frames.
+fn chained_frames(t: &mut T) -> Vec<AudioFrame> {
+    let frames = recorder(t, 1);
+    field(t, 0x2460, ((0, 7), 0x14));
+    field(t, 0x2478, ((0, 6), 0x0A));
+    for i in 0..16 {
+        t.c.wr(0x9A000 + i, 0x10_0000 + i);
+    }
+    // TCBs {CP, C, IM, II}; a chain pointer addresses II
+    for (tcb, next, first) in [(0x9A020, 0x9A033, 0x9A000), (0x9A030, 0x9A023, 0x9A008)] {
+        for (at, v) in (tcb..).zip([next & 0x7_FFFF, 8, 1, first]) {
+            t.c.wr(at, v);
+        }
+    }
+    t.wn("DIV0", (31 << 16) | (1 << 1));
+    t.wn("CPSP0A", 0x9A023 & 0x7_FFFF);
+    // I2S, MSTR, SLEN 23, SPEN_A, SPTRAN, DIFS, SDEN_A, SCHEN_A
+    let i2s = (1 << 11) | (1 << 10) | (23 << 4) | 1 | (1 << 25) | (1 << 15);
+    t.wn("SPCTL0", i2s | (1 << 18) | (1 << 19));
+    t.run(40_000_000);
+    let f = frames.borrow();
+    f.iter().take(4).cloned().collect()
+}
+
+/// Every reset of the chip ends the DMA (HWR table 24-1, "Peripherals"; SPCTL, the counts and the
+/// chain pointers are 0 after it, appendix B): at whatever word of the chain it comes, the port
+/// starts after it as it did the first time, with the first word of the first buffer.
+// TRLC-LINKS: REQ-SIM-008
+#[test]
+fn a_reset_ends_the_dma_of_a_sport() {
+    let slots = |f: &[AudioFrame]| f.iter().map(|f| f.slots.clone()).collect::<Vec<_>>();
+    let mut t = T::noboot();
+    let first = slots(&chained_frames(&mut t));
+    assert_eq!(first.len(), 4);
+    assert!(first.iter().flatten().any(|w| *w != 0));
+    let kinds = [ResetKind::PowerOn, ResetKind::Soft, ResetKind::Running];
+    for (step, kind) in (0..64).zip(kinds.into_iter().cycle()) {
+        t.run(853_333 * step);
+        t.p.reset(kind, &mut t.c);
+        t.c.audio.clear();
+        assert_eq!(
+            slots(&chained_frames(&mut t)),
+            first,
+            "restart {step}, {kind:?}"
+        );
+    }
+}
+
+/// After reset SRU_PBEN0 to 3 tie the enables of DAI pins to the serial ports (HWR appendix B):
+/// DAI5 is driven by SPORT1's channel A as soon as that port transmits, without any routing.
+// TRLC-LINKS: REQ-SIM-110
+#[test]
+fn a_transmitting_sport_drives_its_reset_pin() {
+    let spctl = (1 << 11) | (1 << 10) | (23 << 4) | 1 | (1 << 25);
+    let driven = |cleared: bool| {
+        let mut t = T::noboot();
+        if cleared {
+            (0x2478..0x247C).for_each(|r| t.wr(r, 0));
+        }
+        t.wn("DIV1", (31 << 16) | (1 << 1));
+        t.wn("SPCTL1", spctl);
+        t.run(20_000_000);
+        let pins = t.p.driven_pins().into_iter();
+        pins.map(|p| p.pin).collect::<Vec<_>>()
+    };
+    let at_reset = driven(false);
+    assert!(at_reset.contains(&"DAI5".to_string()), "{at_reset:?}");
+    let cleared = driven(true);
+    assert!(!cleared.iter().any(|p| p.starts_with("DAI")), "{cleared:?}");
 }
 
 // TRLC-LINKS: REQ-SIM-008
@@ -203,6 +339,68 @@ fn sport_core_tx_interrupt_underflow_and_error_registers() {
     assert_eq!(t.rn("SPCTL2") & (1 << 29), 0);
 }
 
+// TRLC-LINKS: REQ-SIM-008
+#[test]
+fn sport_error_clear_flushes_a_multichannel_transmitter() {
+    // clearing the error status resets MCEA (HWR 11-57), which flushes the buffer: enabled
+    // again, the first word is the program's, not the second half of the repeated one
+    let mut t = T::noboot();
+    field(&mut t, 0x2460, ((0, 7), 0x14));
+    field(&mut t, 0x2478, ((0, 6), 0x0A));
+    let frames = recorder(&mut t, 1);
+    t.wn("SPERRCTL0", 1); // DERRA_EN
+    t.wn("SP0CS0", 0xF);
+    t.wn("DIV0", (63 << 16) | (1 << 1)); // 64 SCLK: 4 channels of 16 bits
+                                         // SLEN 15, PACK, ICLK, IFS, SPTRAN; MCEA, MFD 1, NCH 3
+    let ctl = (15 << 4) | (1 << 9) | (1 << 10) | (1 << 14) | (1 << 25);
+    let mcm = 1 | (1 << 1) | (3 << 5);
+    let a = t.p.reg_addr("TXSP0A").unwrap();
+    t.wn("SPCTL0", ctl);
+    t.wn("SPMCTL0", mcm);
+    t.wr(a, 0x2222_1111);
+    while t.rn("SPERRCTL0") & (1 << 4) == 0 {
+        t.run(1000);
+    }
+    t.wn("SPERRCTL0", 1 | (1 << 4));
+    assert_eq!(t.rn("SPMCTL0") & 1, 0);
+    let before = frames.borrow().len();
+    t.wn("SPMCTL0", mcm);
+    t.wr(a, 0x4444_3333);
+    t.wr(a, 0x6666_5555);
+    t.run(20_000_000);
+    let f = frames.borrow();
+    let words: Vec<u32> = (0..4)
+        .map(|k| word_at(&f[before], 1 + 16 * k, 16))
+        .collect();
+    assert_eq!(words, [0x3333, 0x4444, 0x5555, 0x6666]);
+}
+
+// TRLC-LINKS: REQ-SIM-008
+#[test]
+fn sport_disabled_before_the_last_word_interrupt() {
+    // ETDINTEN: a DMA stopped before its last word is out has no interrupt left for the next
+    // use of the channel
+    let mut t = T::noboot();
+    t.c.wr(0x9A000, 0x1234);
+    t.c.wr(0x9A001, 0x5678);
+    t.wn("IISP0A", 0x9A000);
+    t.wn("IMSP0A", 1);
+    t.wn("CSP0A", 2);
+    t.wn("DIV0", (15 << 16) | (3 << 1));
+    t.wn("SPCTLN0", 1 << 1); // ETDINTEN
+                             // standard serial master of 16-bit words, DIFS
+    let ctl = 1 | (15 << 4) | (1 << 10) | (1 << 13) | (1 << 14) | (1 << 15) | (1 << 25);
+    t.wn("SPCTL0", ctl | (1 << 18));
+    t.run(1_000_000); // count expired, the first word is still being shifted
+    assert_eq!((t.rn("CSP0A"), t.c.latched[6]), (0, 0));
+    t.wn("SPCTL0", 0);
+    t.wn("SPCTL0", ctl);
+    let a = t.p.reg_addr("TXSP0A").unwrap();
+    t.wr(a, 0x9ABC);
+    t.run(20_000_000);
+    assert_eq!(t.c.latched[6], 0);
+}
+
 // TRLC-LINKS: REQ-SIM-008, REQ-SIM-050
 #[test]
 fn sport_internal_loopback_std_mode_and_packing() {
@@ -294,6 +492,29 @@ fn pcg_clocks_an_i2s_slave_sport() {
     assert_eq!(word_at(&f[0], 33, 31), 0x1111_1111 >> 1);
 }
 
+// TRLC-LINKS: REQ-SIM-008, REQ-SIM-009
+#[test]
+fn pcgs_that_feed_each_other_have_no_clock() {
+    // PCG_EXTA_I = PCG_CLKB_O, PCG_EXTB_I = PCG_CLKA_O (SRU_CLK4, group A 29 and 28); both on
+    // their external input, clocking SPORT2 as a slave: reported, no frames
+    let mut t = T::noboot();
+    field(&mut t, 0x2434, ((0, 10), 28 << 5 | 29));
+    t.wn("PCG_CTLA1", 4 | (1 << 31));
+    t.wn("PCG_CTLB1", 4 | (1 << 31));
+    t.wn("PCG_CTLA0", 256 | (3 << 30));
+    t.wn("PCG_CTLB0", 256 | (3 << 30));
+    field(&mut t, 0x2430, ((10, 5), 0x1C));
+    field(&mut t, 0x2450, ((10, 5), 0x1C));
+    t.wn("SPCTL2", (1 << 11) | (31 << 4) | 1 | (1 << 25) | (1 << 15));
+    t.run(1_000_000);
+    let log = t.p.take_log();
+    assert!(log.iter().any(|l| l.unimpl && l.msg.contains("own output")));
+    // PCG B on CLKIN again: the chain has a source, 25 MHz / 4 / 4
+    t.wn("PCG_CTLB1", 4);
+    let (n, d) = t.p.pcg_clk_period(0).unwrap();
+    assert_eq!(n / d, 640_000);
+}
+
 // TRLC-LINKS: REQ-SIM-050
 #[test]
 fn asrc_converts_44k1_to_48k_through_sports() {
@@ -311,6 +532,23 @@ fn asrc_converts_44k1_to_48k_through_sports() {
     t.wn("SPCTL1", (1 << 11) | (31 << 4) | 1 | (1 << 18));
     t.run(25_000_000_000); // 25 ms
     check_asrc_sine(&mut t, fin);
+}
+
+// TRLC-LINKS: REQ-SIM-008, REQ-SIM-011
+#[test]
+fn asrc_mute_out_interrupts_when_it_ends() {
+    // DAI_IMASK_FE: the interrupt on leaving mute, 4096 input frames after enabling (HWR
+    // 13-17), without any access to the converter in between
+    let mut t = T::noboot();
+    asrc_input(&mut t, 44_100);
+    t.wn("DAI_IMASK_FE", 1 << 18);
+    asrc_output(&mut t);
+    let ms = 1_000_000_000;
+    t.run(92 * ms);
+    assert_eq!(t.rn("DAI_IRPTL_L"), 0);
+    t.run(ms);
+    assert_eq!(t.rn("DAI_IRPTL_L"), 1 << 18);
+    assert_eq!(t.rn("SRCRAT0") & 0x8000, 0);
 }
 
 // TRLC-LINKS: REQ-SIM-008
@@ -399,16 +637,15 @@ fn check_asrc_sine(t: &mut T, fin: u64) {
     );
 }
 
-// TRLC-LINKS: REQ-SIM-008, REQ-SIM-050
-#[test]
-fn idp_channel_core_fifo_and_dma() {
-    let mut t = T::noboot();
+// TRLC-LINKS: REQ-SIM-008
+/// A 48 kHz I2S source with 64 bits per frame (0x123456, 0xABCDEF) on IDP channel 2.
+fn idp_channel2_from_pins(t: &mut T) {
     // IDP channel 2 from DAI pins: CLK = PB02 (group A 1, SRU_CLK2 bits 24-20... IDP_CLK2 at
     // SRU_CLK2 bits 29-25), FS = PB03 (group C 2, SRU_FS2 bits 29-25), DAT = PB04 (group B 3,
     // SRU_DAT4 bits 23-18)
-    field(&mut t, 0x2432, ((25, 5), 1));
-    field(&mut t, 0x2452, ((25, 5), 2));
-    field(&mut t, 0x2444, ((18, 6), 3));
+    field(t, 0x2432, ((25, 5), 1));
+    field(t, 0x2452, ((25, 5), 2));
+    field(t, 0x2444, ((18, 6), 3));
     let gen = |at: Ps, n: usize, b: u8| {
         let mut slots = vec![0u32; n];
         slots[0] = 0x123456 << 7; // I2S: left 0x123456 one bit after the edge
@@ -434,6 +671,13 @@ fn idp_channel_core_fifo_and_dma() {
         Some(ExtAudioClock::from_rate(0, 48_000, 64)),
         &mut t.c,
     );
+}
+
+// TRLC-LINKS: REQ-SIM-008, REQ-SIM-050
+#[test]
+fn idp_channel_core_fifo_and_dma() {
+    let mut t = T::noboot();
+    idp_channel2_from_pins(&mut t);
     // I2S 24-bit on channel 2, only channel 2 enabled, NSET = 1
     t.wn("IDP_CTL1", 1 << 2);
     t.wn("IDP_CTL0", 1 | (1 << 7) | (1 << (8 + 3 * 2)));
@@ -456,6 +700,85 @@ fn idp_channel_core_fifo_and_dma() {
     t.run(100_000_000);
     let got: Vec<u32> = (0..4).map(|i| t.c.rd(0x9B800 + i)).collect();
     assert_eq!(got, [0x1234_5608, 0xABCD_EF00, 0x1234_5608, 0xABCD_EF00]);
+    // data of a channel whose DMA is finished is ignored (HWR 12-22, 12-23): no FIFO words, no
+    // overflow
+    t.run(200_000_000);
+    assert_eq!(t.rn("DAI_STAT0"), 0);
+}
+
+// TRLC-LINKS: REQ-SIM-008, REQ-SIM-041
+#[test]
+fn routing_of_other_signals_leaves_the_audio_stream_alone() {
+    // a routing write that changes no clock of the IDP channel or the S/PDIF transmitter must
+    // not cost them the frame in progress; PBEN20 toggles once per frame
+    let run = |writes: bool| -> (usize, usize) {
+        let mut t = T::noboot();
+        // PBEN02..PBEN04 = LOW: by default SPORT0 drives these pins
+        field(&mut t, 0x2478, ((6, 18), 0));
+        idp_channel2_from_pins(&mut t);
+        let frames = spdif_transmitter(&mut t);
+        t.wn("IDP_DMA_I2", 0x9B800);
+        t.wn("IDP_DMA_M2", 1);
+        t.wn("IDP_DMA_C2", 64);
+        t.wn("IDP_CTL1", (1 << 2) | (1 << 10));
+        t.wn("IDP_CTL0", (1 << 5) | (1 << 7) | (1 << (8 + 3 * 2)));
+        for k in 0..20 {
+            t.run(1_000_000_000_000 / 48_000);
+            if writes {
+                field(&mut t, 0x247B, ((24, 6), k % 2));
+            }
+        }
+        let n = frames.borrow().len();
+        (64 - t.rn("IDP_DMA_C2") as usize, n)
+    };
+    let quiet = run(false);
+    assert!(quiet.0 >= 36 && quiet.1 >= 18, "{quiet:?}");
+    assert_eq!(run(true), quiet);
+}
+
+// TRLC-LINKS: REQ-SIM-008
+#[test]
+fn right_justified_words_longer_than_the_channel() {
+    // HWR 12-6: frames are 64 bits. A shorter one has fewer bits than a 24-bit right-justified
+    // word: the missing upper bits read 0, in the IDP and in the ASRC's input port
+    let bits: Vec<bool> = (0..64).map(|k| k % 3 == 0).collect();
+    let all = |a: usize, b: usize| (a..b).fold(0u32, |w, k| w << 1 | u32::from(k % 3 == 0));
+    let word = crate::idp::right_justified;
+    assert_eq!(word(&bits, (0, 32), 24), all(8, 32));
+    assert_eq!(word(&bits, (32, 64), 24), all(40, 64));
+    assert_eq!(word(&bits[..32], (0, 16), 24), all(0, 16));
+    assert_eq!(word(&bits[..32], (16, 32), 24), all(16, 32));
+    let mut t = T::noboot();
+    idp_channel2_from_pins(&mut t);
+    let (pins, clock) = (
+        crate::AudioClockPins {
+            fs: 3,
+            clk: Some(2),
+        },
+        ExtAudioClock::from_rate(0, 48_000, 32),
+    );
+    t.p.set_audio_clock(pins, Some(clock), &mut t.c);
+    t.wn("IDP_CTL1", 1 << 2);
+    t.wn("IDP_CTL0", (1 << 7) | (4 << (8 + 3 * 2)));
+    t.run(50_000_000);
+    assert_ne!(t.rn("DAI_STAT0") >> 28, 0);
+}
+
+// TRLC-LINKS: REQ-SIM-008
+#[test]
+fn idp_overflow_bits_stay_until_cleared() {
+    // HWR 12-23: sticky, cleared by IDP_CLROVR; clearing IDP_EN flushes the FIFO (A-175)
+    let mut t = T::noboot();
+    idp_channel2_from_pins(&mut t);
+    let ctl0 = (1 << 7) | (1 << (8 + 3 * 2));
+    t.wn("IDP_CTL1", 1 << 2);
+    t.wn("IDP_CTL0", ctl0);
+    t.run(200_000_000);
+    assert_eq!(t.rn("DAI_STAT0"), 8 << 28 | 1 << 10);
+    t.wn("IDP_CTL0", 0);
+    assert_eq!(t.rn("DAI_STAT0"), 1 << 10);
+    t.wn("IDP_CTL0", 1 << 6);
+    assert_eq!(t.rn("DAI_STAT0"), 0);
 }
 
 // TRLC-LINKS: REQ-SIM-050
@@ -736,6 +1059,7 @@ fn sport_21371_dma_signed_modify_wraps_at_19_bits() {
     assert_eq!(t.c.latched[6], 1);
 }
 
+// TRLC-LINKS: REQ-SIM-008
 fn attach_tdm_rx_lane(t: &mut T, pin: u8, (origin, period): (Ps, Ps)) {
     t.c.audio.push((
         pin,
@@ -760,6 +1084,7 @@ fn attach_tdm_rx_lane(t: &mut T, pin: u8, (origin, period): (Ps, Ps)) {
     ));
 }
 
+// TRLC-LINKS: REQ-SIM-008
 fn write_ping_pong_tcb(t: &mut T, lane: char, (desc, buf): (u32, u32)) {
     for block in 0..2 {
         let next = desc + (1 - block) * 4 + 3;
@@ -770,6 +1095,7 @@ fn write_ping_pong_tcb(t: &mut T, lane: char, (desc, buf): (u32, u32)) {
     t.wn(&format!("CPSP7{lane}"), (desc + 3) & 0x7FFFF);
 }
 
+// TRLC-LINKS: REQ-SIM-008
 fn verify_tdm_lane_buffer(t: &T, pin: u32, buf: u32) {
     for i in 0..32 * 8u32 {
         assert_eq!(
@@ -828,6 +1154,7 @@ fn sport_21371_tdm_ping_pong_two_lanes() {
     assert_ne!(t.rn("IISP7B"), 0x19200);
 }
 
+// TRLC-LINKS: REQ-SIM-008
 fn fill_tx_block(t: &mut T, (desc, next): (u32, u32), (buf, tag): (u32, u32)) {
     for (i, w) in [next, 128, 1, buf].into_iter().enumerate() {
         t.c.wr(desc + u32::try_from(i).unwrap(), w);

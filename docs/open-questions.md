@@ -98,7 +98,11 @@ question, then the model's choice.
 32. **SPMCTLx DMA status bits 26-27, 30-31** ("compatible to legacy programming model"):
     Model: they show the paired SPORT's (n xor 1) channel status, bits 24-25/28-29 the own.
 33. **Slave SPORT enabled during a frame** (11-58 FSED, external FS): Model: the first frame
-    processed starts at the first frame sync at least 3 SCLK after enabling.
+    processed starts at the first frame sync at least 3 SCLK after enabling. If the board declares the
+    length of the frame sync ([`ClockForm`]) and FSED is 0, a multichannel SPORT that is enabled within
+    an active frame sync starts at the next bit and every later frame stays shifted by that much. The
+    manual says only that it then "behaves similar to previous SHARCs"; that the shift stays is the
+    dearer reading, and it is meant for frames that their slots fill.
 34. **PCG phase direction** (15-9: "if the phase shift is 1, the frame sync output transitions
     one input clock period ahead of the clock transition"; the I2S example uses phase =
     CLKDIV/2 to put FS edges on SCLK falling edges). Model: FS rising edges at
@@ -110,7 +114,7 @@ question, then the model's choice.
 37. **UART receive errors at frame level**: a character whose bit period differs from the
     receiver's by more than half a bit over the frame is a framing error; parity is checked
     against the sender's parity bit; a break is an all-zero character with framing error.
-38. **FIR accelerator summation order** (7-34: four MACs on every fourth tap, then "adds the
+38. **FIR accelerator summation order** (7-35: four MACs on every fourth tap, then "adds the
     four MAC outputs together to the previous partial sum"). Model: MAC k accumulates taps
     k, k+4, ... in order, the first product initializing it; result ((MAC0 + MAC1) + (MAC2 +
     MAC3)) + partial, partial = +0 in the first iteration. Each operation is exact IEEE
@@ -121,16 +125,31 @@ question, then the model's choice.
 40. **IIR biquad operation order** (fig. 7-10, one MAC): Model: y = A0 x + D2;
     D2' = (A1 x + B1 y) + D1; D1' = A2 x + B2 y. 40-bit mode uses the same rules with a
     31-bit fraction.
-41. **FIR/IIR MACSTAT clearing** (7-45: "cleared only when the register is read and the
+41. **FIR/IIR MACSTAT clearing** (7-48: "cleared only when the register is read and the
     previous set of MAC operations resulted in a non-zero/valid output"). Model: a read
     returns the sticky bits and leaves set those raised by the last channel's operations.
 42. **FIR/IIR timing**: outputs and the TCB write back appear in memory at the end of the
-    channel time given by the throughput formulas (7-46, 7-63); the IIR coefficient pass
-    takes 36 + 14 x biquads PCLK per channel (not specified).
+    channel time given by the throughput formulas (7-50 with its decimation term, 7-74). The
+    published errata of the HWR (NR003851E, DOC-1709) correct the IIR: the round of C channels
+    is 7 PCLK shorter, and the coefficient pass takes 18 + 14 x biquads PCLK per channel for an
+    odd and 17 + 14 x biquads for an even number of biquads. Not specified: at which channel the
+    7 PCLK are saved (Model: the last) and the coefficient pass in 40-bit mode (Model: twice the
+    14 per biquad, as each value is two words, 7-67).
+    Specified but not modelled: the time of saving the biquad states with IIR_SS (7-68); here
+    they are in memory at once.
+    Specified but not modelled: a FIR of more than 1024 taps writes the sums of each pass into the
+    output buffer and reads them back for the next (7-33, 7-45). Here the buffer changes once, at
+    the end, so software that takes a changed output for a finished one passes here and is wrong.
+    The words of the further passes do count for the bus and the blocks. That each pass fetches the
+    inputs of the window again follows from figure 7-5; no count of words is printed.
+    Not specified: the time of such a filter, as 7-50 gives it for up to 1024 taps. Model: the same
+    formula.
     Clearing FIR_EN or IIR_EN during a run: the manual does not say whether the run ends at once,
     completes a write under way or goes on to its end. It says so only of the IIR's save state,
     which completes (7-68); that a DMA ends with its enable bit holds without chaining (3-31),
     and the accelerators are chained. Model: the run ends at once and its results are dropped.
+    To measure on a unit: stop a run at different times, then look whether its output buffer,
+    II and OI change afterwards. Until then software lets a run finish before it reuses the memory.
 43. **ASRC transfer function**: the 64-tap, 2^20-phase coefficient ROM and servo loop are not
     published (13-5..13-8). Model: Blackman-windowed sinc interpolation (64 taps, cutoff
     0.45 x min(fsin, fsout)) at the output frame time minus 48 input periods (13-10 group
@@ -171,11 +190,21 @@ question, then the model's choice.
       those slots are not moved.
     - The rotating link-port and MLB groups are treated as fixed.
     - Freezing (FRZDMA/FRZCR/FRZSP) is not modelled.
-    - ACC and FFT words are spread evenly over the job time.
+    - ACC and FFT words: the TCB, the coefficients and the delay line of a FIR channel come in one
+      burst at its start (7-42, 7-50), all others are spread evenly over the rest of the job.
+    - Wait of an accelerator: it is the last in the order (table 3-29), and the manual gives its
+      times without other DMA. Model, an upper bound: a job ends later by the whole time that other
+      groups held IOD0 during it, although a FIR channel fetches only one input per output after its
+      start and could go on computing.
+    - Wait of the core: PGR 7-20 says that an instruction with a block conflict takes "two or three"
+      cycles, and 7-21 that I/O wins and asks at most once in two core cycles. Model: a DMA word holds
+      its block for both of these cycles, and each data access of the core that meets it costs one more
+      cycle, two for a word at most: the I/O holds the block no longer than that. To measure on a unit: a
+      loop of loads from one block, with and without a FIR run in that block.
+    - Not modelled: a DMA word in the block that code is fetched from also delays the fetch (PGR 4-110).
+    - `--no-accelerator-waits` turns both waits of the accelerators off, to compare the figures.
     - A SPORT RX word that finds two writes still pending sets DERR, but its data is still
       written; it is not dropped.
-    - The core block-conflict stall and the external-port core wait are offered as queries
-      (`core_block_conflict`, `ext_core_wait`) for the core model to adopt.
 51. **SPIF after disabling the SPI**: reset value 0x01 (A-226). The manual does not say what SPIF
     reads after SPIEN is cleared in the middle of a word, for example right after an SPI boot.
     Model: clearing SPIEN sets SPIF again, so the port reads idle as it does at reset.
@@ -268,20 +297,12 @@ question, then the model's choice.
       reverse.
     - Model: chapter 5, which describes the mechanism. A word offered to a disabled port sets
       LRRQ there; the other side's receiver becoming ready at a disabled port sets LTRQ.
-    - Application code that reads LSTAT in its link ISR and discards the value is not affected
-      by the choice. UNVERIFIED on hardware.
-
-59. **ADSP-21489 SDRAM reset/idle status polarity** (HWR rev 1.1, A-37 table A-15,
-    4-158, appendix B). Table A-15 says SDRS=1 means a power-up sequence occurred,
-    but appendix B resets SDSTAT0 to 8 and 4-158 says SDRS=1 means initialization
-    has not been initiated. Model: the reset value and programming procedure;
-    SDRS clears at the dummy access that starts initialization. SDCI follows the
-    table's numeric descriptions (0=idle, 1=access), despite its "Idle" name;
-    it is asserted during initialization and cleared at completion. Ordinary
-    access/refresh SDCI timing and SDSTAT1 bank state are not implemented.
-    Initialization timing counts precharge, eight tRFC=tRAS+tRP refreshes and
-    two load-mode clocks (4-32..4-42, A-33); extra controller overhead is not
-    specified or calibrated. These choices are unverified on silicon.
+    - The maker's DSP firmware, run in the simulator, does not depend on the choice. UNVERIFIED on
+      hardware.
+59. **FIR/IIR: DMAEN set in a later write than EN** (7-51 step 5, 7-59 step 6, 7-78, A-79): the
+    programming models set both in one write, and 7-51 names "the enable bit" as the start.
+    Whether a unit enabled without its DMA starts when the DMA is enabled is not stated. Model:
+    it does not start, and the write is reported.
 60. **#lckr-2148x Link port clock ratio on the ADSP-2148x**: `PMCTL.LCKR` (HWR A-10) divides the
     link port clock, and these parts have no link ports (DS-2148x table 2). Model: the field is
     not writable and reads 0. This is inferred; whether the silicon resets it to 10 as on the
@@ -295,6 +316,17 @@ question, then the model's choice.
     on (loader manual 5-30..5-32, EE-345 listing 7). Model (classic SHARC): inside the innermost
     loop, an instruction rewritten up to three places ahead runs as it was fetched; in straight
     code, in an outer loop's body past the inner one and on the SHARC+ the new word acts at once.
+63. **ADSP-21489 SDRAM reset/idle status polarity** (HWR rev 1.1, A-37 table A-15,
+    4-158, appendix B). Table A-15 says SDRS=1 means a power-up sequence occurred,
+    but appendix B resets SDSTAT0 to 8 and 4-158 says SDRS=1 means initialization
+    has not been initiated. Model: the reset value and programming procedure;
+    SDRS clears at the dummy access that starts initialization. SDCI follows the
+    table's numeric descriptions (0=idle, 1=access), despite its "Idle" name;
+    it is asserted during initialization and cleared at completion. Ordinary
+    access/refresh SDCI timing and SDSTAT1 bank state are not implemented.
+    Initialization timing counts precharge, eight tRFC=tRAS+tRP refreshes and
+    two load-mode clocks (4-32..4-42, A-33); extra controller overhead is not
+    specified or calibrated. These choices are unverified on silicon.
 
 ## sharc
 
@@ -309,8 +341,8 @@ Each item: question, source, choice made.
    negative odd sums not stated. Model: TRUNC = 1 toward zero, TRUNC = 0 nearest even.
 4. **#mv-bits** Multiplier MV for fractional results: PGR 11-50 says 33 (signed) / 32 (unsigned)
    upper bits; table A-6 (A-18) says 17 / 16 (the bits above MR1). Model: table A-6. Integer: 49/48.
-5. **#mul-round** Multiplier rounding (R modifier, RND): ties not specified. Model: nearest even
-   at bit 32, MR0 cleared in the rounded 80-bit result.
+5. **#mul-round** Multiplier rounding (R modifier, RND): ties go to the even value, for fixed-point
+   products too (PGR 3-39). Not specified: MR0 of the rounded 80-bit result. Model: cleared.
 6. **#mn** MN "result negative": model bit 79 of the 80-bit result, also for Rn destinations.
 7. **#shift-y** LSHIFT/ASHIFT/ROT/BSET/... "by the 32-bit value in Ry" (PGR 11-56) versus the 8-bit
    SHF8 field (PGR 3-23 fig. 3-4). Model: SHF8 (low 8 bits of the fixed field, signed).
@@ -387,7 +419,10 @@ Each item: question, source, choice made.
     hardware. `crates/sharc/src/elf/dxe.rs` resolves the target processor and SRAM bounds via
     `sharc-chip`, rejects unknown tags, widths, strides or ambiguous NOBITS sections with clear
     errors, and holds no vendor code, tables or files.
-
+29. **#clip-minimum** Rn = CLIP Rx BY Ry (PGR 11-22) speaks of the absolute value of an operand,
+    which 32 bits do not hold for 0x80000000; it does not say what happens then. For ABS (11-14) the
+    manual names an overflow there. Model: the magnitude is 2^31, so CLIP 0x80000000 BY y gives -|y|.
+    If the magnitude wraps on the chip, the result is 0x80000000. Software should not depend on it.
 
 ## sharc: SHARC+ core (ADSP-2156x, `plus` module)
 

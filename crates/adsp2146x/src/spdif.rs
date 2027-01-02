@@ -206,13 +206,32 @@ impl Adsp2146x {
     }
 
     // TRLC-LINKS: REQ-SIM-008
-    /// DIT input frame timing restarts.
+    /// DIT input frame timing restarts; with the clock as before, the frame in progress goes on.
     pub(crate) fn dit_restart(&mut self) {
-        if let Some(e) = self.spdif.ev.take() {
+        let running = self.spdif.ev.take();
+        let clock = self.dit_clock();
+        if running.is_some() && clock == Some((self.spdif.origin, self.spdif.period)) {
+            self.spdif.ev = running;
+            return;
+        }
+        if let Some(e) = running {
             self.sched.cancel(e);
         }
-        if self.spv(DITCTL) & 1 == 0 {
+        let Some((o, period)) = clock else {
             return;
+        };
+        self.spdif.origin = o;
+        self.spdif.period = period;
+        self.spdif.frame = ((self.now as f64 - o as f64) / period).floor().max(0.0) as u64 + 1;
+        let at = o + ((self.spdif.frame + 1) as f64 * period) as Ps;
+        self.spdif.ev = Some(self.sched.at(at, Ev::Dit));
+    }
+
+    // TRLC-LINKS: REQ-SIM-008
+    /// Origin and period (ps) of the input frames of the enabled transmitter.
+    fn dit_clock(&mut self) -> Option<(Ps, f64)> {
+        if self.spv(DITCTL) & 1 == 0 {
+            return None;
         }
         let i2s = (self.spv(DITCTL) >> 6) & 7 == 1;
         let s = self.sru_trace(dest::DIT_FS);
@@ -223,15 +242,10 @@ impl Adsp2146x {
                     "S/PDIF transmitter: waiting for a frame sync (source without a running clock yet)",
                 );
             }
-            return;
+            return None;
         };
         self.spdif.waiting = false;
-        let period = n as f64 / d as f64;
-        self.spdif.origin = o;
-        self.spdif.period = period;
-        self.spdif.frame = ((self.now as f64 - o as f64) / period).floor().max(0.0) as u64 + 1;
-        let at = o + ((self.spdif.frame + 1) as f64 * period) as Ps;
-        self.spdif.ev = Some(self.sched.at(at, Ev::Dit));
+        Some((o, n as f64 / d as f64))
     }
 
     // TRLC-LINKS: REQ-SIM-008

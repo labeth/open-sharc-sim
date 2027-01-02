@@ -17,7 +17,11 @@
 //! - A TCB load is atomic: it reserves its bus for the table 3-32 core cycles (HWR 3-37).
 //! - Block conflicts (PGR 7-20): IO0 wins over IO1 (the EP DMA access moves one PCLK), and IO
 //!   wins over the core: [`Adsp2146x::core_block_conflict`] tells the core model that a DMA
-//!   access holds the block in that core cycle.
+//!   access holds the block in that core cycle. A core instruction then takes "two or three"
+//!   cycles: here one more for each of its data accesses that meets a DMA word.
+//! - The accelerators (groups M and N, the lowest) compute a job at once; its words get their
+//!   places in time afterwards ([`Work`]). They wait for every other group: an upper bound, see
+//!   [`Adsp2146x::set_accelerator_waits`].
 //!
 //! Every grant is kept as a reserved interval. A request takes the first gap at or after its
 //! request time that no request of equal or higher priority holds. A lower priority transfer
@@ -114,6 +118,10 @@ pub struct DmaStats {
     pub sport_rx_late: u64,
     /// core cycles lost to IO block conflicts reported through `core_block_conflict`
     pub core_block_stalls: u64,
+    /// those of them that met a word of an accelerator
+    pub core_accelerator_stalls: u64,
+    /// time that the accelerators waited for other peripheral DMA
+    pub accelerator_wait_ps: u128,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -121,6 +129,8 @@ pub struct DmaStats {
 struct Bus {
     /// granted transfers not yet over, by start time: (start, end, rank)
     res: std::collections::VecDeque<(Ps, Ps, u32)>,
+    /// the longest of them so far
+    longest: Ps,
     last_read_end: Ps,
     /// rotating priority: the group served last
     last: Option<u8>,
@@ -135,9 +145,54 @@ pub(crate) struct Arb {
     /// recent IO accesses per internal block: (start, end, from IOD0)
     blk: [[(Ps, Ps, bool); 8]; 4],
     blk_i: [usize; 4],
-    /// memory words read through `mem_rd32` (for the accelerators' spread transfers)
-    pub rd_cnt: u64,
+    /// addresses read through `mem_rd32` while an accelerator computes a job
+    reads: Option<Vec<u32>>,
+    /// the words of the accelerator's job that hold an internal block
+    words: std::collections::VecDeque<JobWord>,
+    /// time that IOD0 was held by the groups that go before the accelerators
+    others: Ps,
+    /// `others` up to which the running job has waited
+    waited: Ps,
+    /// end of the last of those transfers
+    others_until: Ps,
+    /// neither the accelerators nor the core wait for each other's DMA words
+    no_waits: bool,
     pub stats: DmaStats,
+}
+
+/// Place of the accelerators' words within their groups, which have no other: marks them in a rank.
+const JOB: u8 = 0xFF;
+
+/// Core cycles that one word can cost: it holds its block for one PCLK (PGR 7-21).
+const JOB_WORD_CYCLES: u8 = 2;
+
+/// A word of an accelerator's job in internal memory. All take the same time, so the words that start
+/// first end first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(feature = "snapshot", derive(serde::Serialize, serde::Deserialize))]
+struct JobWord {
+    start: Ps,
+    end: Ps,
+    block: usize,
+    /// core cycles that it has cost
+    cost: u8,
+}
+
+/// How long an accelerator's job takes (PCLK), and which of the words it reads come in one burst at
+/// its start: (words, PCLK).
+#[derive(Clone, Copy)]
+pub(crate) struct Work {
+    pub cycles: u64,
+    pub burst: (usize, u64),
+}
+
+impl Arb {
+    // TRLC-LINKS: REQ-SIM-011
+    pub(crate) fn note_read(&mut self, addr: u32) {
+        if let Some(r) = &mut self.reads {
+            r.push(addr);
+        }
+    }
 }
 
 // TRLC-LINKS: REQ-SIM-011
@@ -160,9 +215,14 @@ impl Bus {
         while self.res.front().is_some_and(|f| f.1 <= now && f.0 <= now) {
             self.res.pop_front();
         }
-        // sorted by start, t only grows: one pass finds the first fitting gap
+        self.longest = self.longest.max(cost);
+        // sorted by start, t only grows: one pass finds the first fitting gap, from the first
+        // transfer on that may last until `at`
         let mut t = at;
-        for &(s, e, r) in &self.res {
+        let near = self
+            .res
+            .partition_point(|x| x.0.saturating_add(self.longest) <= at);
+        for &(s, e, r) in self.res.range(near..) {
             if r <= rank && s < t + cost && t < e {
                 t = e;
             }
@@ -215,8 +275,18 @@ impl Adsp2146x {
         let stats = std::mem::take(&mut self.arb.stats);
         self.arb = Arb {
             stats,
+            no_waits: self.arb.no_waits,
             ..Default::default()
         };
+    }
+
+    // TRLC-LINKS: REQ-SIM-011
+    /// Whether the FIR, IIR and FFT accelerators wait for other peripheral DMA, and the core for
+    /// their words (default: yes). The wait of an accelerator is an upper bound: the whole time that
+    /// other groups hold IOD0 during its job, although it could go on with what it has fetched. Off:
+    /// a job takes the time of its formula, and costs the core nothing.
+    pub fn set_accelerator_waits(&mut self, on: bool) {
+        self.arb.no_waits = !on;
     }
 
     // TRLC-LINKS: REQ-SIM-011
@@ -304,6 +374,10 @@ impl Adsp2146x {
         self.arb.iod0.last = Some(req.grp);
         self.arb.stats.iod0.add(start - at, c);
         self.arb.stats.group[req.grp as usize].add(start - at, c);
+        if req.grp < grp::M {
+            self.arb.others += c;
+            self.arb.others_until = self.arb.others_until.max(start + c);
+        }
         self.blk_note(addr, (start, start + c.min(p1)), true);
         start + c
     }
@@ -333,20 +407,100 @@ impl Adsp2146x {
     }
 
     // TRLC-LINKS: REQ-SIM-011
-    /// `n` transfers of an engine that computes a whole job at once (ACC, FFT), placed evenly
-    /// over the job's run time `from..to` (the engine's own timing formula already includes
-    /// its bus time; this makes the words compete with the other requesters).
-    pub(crate) fn arb_spread(
+    /// An accelerator begins to compute a job: from now on its reads are noted.
+    pub(crate) fn arb_job_begin(&mut self) {
+        self.arb.reads = Some(Vec::new());
+    }
+
+    // TRLC-LINKS: REQ-SIM-011
+    /// The job that began last takes `work` and writes the words at `writes`: its words get their
+    /// places in time (the engine's own timing formula already includes its bus time; this makes
+    /// them compete with the other requesters). Returns when the job ends.
+    pub(crate) fn arb_job(&mut self, work: Work, writes: &[u32], link: &mut dyn CoreLink) -> Ps {
+        let reads = self.arb.reads.take().unwrap_or_default();
+        let (first, rest) = reads.split_at(work.burst.0.min(reads.len()));
+        let from = self.now;
+        let (mid, to) = (
+            from + self.pclk_ps(work.burst.1),
+            from + self.pclk_ps(work.cycles),
+        );
+        let (input, output) = (Req::new(grp::M, JOB), Req::new(grp::N, JOB));
+        self.arb.words.clear();
+        // what is granted already and still to come counts as well
+        let held = self.arb.others_until.saturating_sub(from);
+        self.arb.waited = self.arb.others.saturating_sub(held);
+        self.arb_spread((input, false, first), (from, mid), link);
+        self.arb_spread((input, false, rest), (mid, to), link);
+        self.arb_spread((output, true, writes), (mid, to), link);
+        self.arb.words.make_contiguous().sort_unstable();
+        to
+    }
+
+    // TRLC-LINKS: REQ-SIM-011
+    /// Transfers of the words at `addrs`, placed evenly over `from..to`.
+    fn arb_spread(
         &mut self,
-        (req, write, n): (Req, bool, u64),
+        (req, write, addrs): (Req, bool, &[u32]),
         (from, to): (Ps, Ps),
         link: &mut dyn CoreLink,
     ) {
-        let span = to.saturating_sub(from) as u128;
-        for k in 0..n {
-            let at = from + (span * k as u128 / n as u128) as Ps;
-            self.arb_xfer((req, 0, write), (at, None), link);
+        let p1 = self.pclk_ps(1);
+        // span * k / n in parts, so that the product stays small
+        let (span, n) = (to.saturating_sub(from), addrs.len() as Ps);
+        for (k, &a) in addrs.iter().enumerate() {
+            let k = k as Ps;
+            let at = from + span / n * k + span % n * k / n;
+            let end = self.arb_xfer((req, 0, write), (at, None), link);
+            if let Some(b) = mem_block(a).filter(|_| !self.arb.no_waits) {
+                self.arb.words.push_back(JobWord {
+                    start: end.saturating_sub(p1),
+                    end,
+                    block: b,
+                    cost: 0,
+                });
+            }
         }
+    }
+
+    // TRLC-LINKS: REQ-SIM-011
+    /// How much longer the accelerator's job takes, asked when it would end: the time that the other
+    /// groups held IOD0 since it began or was asked last. 0: it ends.
+    pub(crate) fn arb_job_wait(&mut self) -> Ps {
+        let wait = self.arb.others - self.arb.waited;
+        self.arb.waited = self.arb.others;
+        if self.arb.no_waits {
+            return 0;
+        }
+        self.arb.stats.accelerator_wait_ps += wait as u128;
+        wait
+    }
+
+    // TRLC-LINKS: REQ-SIM-011
+    /// The accelerator was stopped: its words do not come any more.
+    pub(crate) fn arb_job_stop(&mut self) {
+        self.arb.words.clear();
+        self.arb.iod0.res.retain(|r| r.2 & 0xFF != u32::from(JOB));
+    }
+
+    // TRLC-LINKS: REQ-SIM-011
+    /// The words of the accelerator's job that end after `t`.
+    fn job_words(&self, t: Ps) -> impl Iterator<Item = &JobWord> {
+        let first = self.arb.words.partition_point(|w| w.end <= t);
+        self.arb.words.range(first..)
+    }
+
+    // TRLC-LINKS: REQ-SIM-011
+    /// Whether a word of the accelerator's job holds the block of `addr` within `from..to`; it then
+    /// costs the core a cycle.
+    fn job_busy(&mut self, addr: u32, (from, to): (Ps, Ps)) -> bool {
+        let Some(b) = mem_block(addr) else {
+            return false;
+        };
+        let words = &mut self.arb.words;
+        let first = words.partition_point(|w| w.end <= from);
+        let mut near = words.range_mut(first..).take_while(|w| w.start < to);
+        let hit = near.find(|w| w.block == b && w.cost < JOB_WORD_CYCLES);
+        hit.map(|w| w.cost += 1).is_some()
     }
 
     // TRLC-LINKS: REQ-SIM-011
@@ -377,7 +531,7 @@ impl Adsp2146x {
     }
 
     // TRLC-LINKS: REQ-SIM-011
-    /// A core access to external memory at `at` (rs-sharc / the board): returns how long the
+    /// A core access to external memory at `at`, for the core or the board: returns how long the
     /// core waits for the external port bus before its access starts, per EPCTL.EPBR, and
     /// reserves the bus for the access.
     pub fn ext_core_wait(&mut self, addr: u32, at: Ps, link: &mut dyn CoreLink) -> Ps {
@@ -395,7 +549,7 @@ impl Adsp2146x {
     // TRLC-LINKS: REQ-SIM-011
     /// A core access to external memory at `at`: the time the core is held, i.e. the
     /// external port bus wait (EPBR order against SPORT and EP DMA) plus the access itself
-    /// (DDR2 row, refresh and CAS timing, or the AMI wait states). For rs-sharc's
+    /// (DDR2 row, refresh and CAS timing, or the AMI wait states). For the core's
     /// `SharcBus::ext_wait`, which charges this on top of the instruction's own cycle.
     ///
     /// A DDR2 access overlaps that cycle ([`Self::ddr2_core_overlap`]). The bus stays reserved
@@ -475,6 +629,7 @@ impl Adsp2146x {
             .flatten()
             .filter(|&&(s, e, _)| e > s && e > now)
             .map(|&(s, _, _)| s.max(now))
+            .chain(self.job_words(now).next().map(|w| w.start.max(now)))
             .min();
         match (self.sched.next_time(), held) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -487,10 +642,10 @@ impl Adsp2146x {
     /// cycle starting at `at`; the core access then takes an extra cycle (PGR 7-20 rule 3).
     pub fn core_block_conflict(&mut self, addr: u32, at: Ps) -> bool {
         let c = self.cclk_ps(1);
-        let hit = self.blk_busy(addr, (at, at + c), false);
-        if hit {
-            self.arb.stats.core_block_stalls += 1;
-        }
+        let job = self.job_busy(addr, (at, at + c));
+        let hit = job || self.blk_busy(addr, (at, at + c), false);
+        self.arb.stats.core_block_stalls += u64::from(hit);
+        self.arb.stats.core_accelerator_stalls += u64::from(job);
         hit
     }
 }

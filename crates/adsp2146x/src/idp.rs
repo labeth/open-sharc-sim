@@ -122,6 +122,14 @@ fn pdap_part_3(d: u32, n: u32) -> u32 {
     }
 }
 
+// TRLC-LINKS: REQ-SIM-008
+/// The `n` bits before `end` of a right-justified channel that starts at `start`, MSB first.
+/// Bits before the channel (a frame shorter than the 64 bits of HWR 12-6) read 0.
+pub(crate) fn right_justified(bits: &[bool], (start, end): (usize, usize), n: usize) -> u32 {
+    let bit = |k: usize| k >= n + start && bits.get(k - n).copied().unwrap_or(false);
+    (0..n).fold(0, |w, i| w << 1 | u32::from(bit(end + i)))
+}
+
 impl Adsp2146x {
     // TRLC-LINKS: REQ-SIM-008
     pub(crate) fn idp_init(&mut self) {
@@ -188,37 +196,32 @@ impl Adsp2146x {
         let _ = link;
         self.pdap_restart();
         for x in 0..8 {
-            if let Some(e) = self.idp.ch[x].ev.take() {
-                self.sched.cancel(e);
-            }
+            let running = self.idp.ch[x].ev.take();
             let off = self.dv(CTL0) & IDP_EN == 0 || self.dv(CTL1) >> x & 1 == 0;
             if !off && !self.pdap_on(x) {
-                self.idp_start_channel(x);
+                self.idp_start_channel(x, running);
+            } else if let Some(e) = running {
+                self.sched.cancel(e);
             }
         }
     }
 
     // TRLC-LINKS: REQ-SIM-008
-    /// Start channel `x` on its frame sync: unused channels are routed to LOW (HWR 12-16).
-    fn idp_start_channel(&mut self, x: usize) {
-        let i2s = self.idp_smode(x) & 1 == 1 && self.idp_smode(x) < 4;
-        let s = self.sru_trace(dest::IDP_FS + x as u16);
-        if s == sig::LOW || s == sig::HIGH {
+    /// Start channel `x` on its frame sync, or go on (`running`: the event at the end of its
+    /// frame in progress) when its clocks are as before.
+    fn idp_start_channel(&mut self, x: usize, running: Option<EventId>) {
+        let clock = self.idp_clock(x);
+        let ch = &mut self.idp.ch[x];
+        if running.is_some() && clock == Some((ch.origin, ch.period, ch.bits)) {
+            ch.ev = running;
             return;
         }
-        let Some((o, n, d)) = self.audio_src_frame(s, i2s) else {
-            self.unimpl(format!(
-                "IDP channel {x}: frame sync from a source without a modelled clock"
-            ));
+        if let Some(e) = running {
+            self.sched.cancel(e);
+        }
+        let Some((o, period, bits)) = clock else {
             return;
         };
-        let period = n as f64 / d as f64;
-        let c = self.sru_trace(dest::IDP_CLK + x as u16);
-        let bits = self
-            .clock_period(c)
-            .map(|(bn, bd)| (period / (bn as f64 / bd as f64)).round() as u32)
-            .unwrap_or(64)
-            .max(2);
         let f0 = ((self.now as f64 - o as f64) / period).floor().max(0.0) as u64 + 1;
         let ch = &mut self.idp.ch[x];
         ch.origin = o;
@@ -228,6 +231,36 @@ impl Adsp2146x {
         // the frame's words are complete at the next frame start
         let at = o + ((f0 + 1) as f64 * period) as Ps;
         ch.ev = Some(self.sched.at(at, Ev::Idp(x as u8)));
+    }
+
+    // TRLC-LINKS: REQ-SIM-008
+    /// Frame origin, frame period (ps) and bits per frame of channel `x`; unused channels are
+    /// routed to LOW (HWR 12-16).
+    fn idp_clock(&mut self, x: usize) -> Option<(Ps, f64, u32)> {
+        let i2s = self.idp_smode(x) & 1 == 1 && self.idp_smode(x) < 4;
+        let s = self.sru_trace(dest::IDP_FS + x as u16);
+        if s == sig::LOW || s == sig::HIGH {
+            return None;
+        }
+        let Some((o, n, d)) = self.audio_src_frame(s, i2s) else {
+            self.unimpl(format!(
+                "IDP channel {x}: frame sync from a source without a modelled clock"
+            ));
+            return None;
+        };
+        let period = n as f64 / d as f64;
+        let c = self.sru_trace(dest::IDP_CLK + x as u16);
+        let bits = self
+            .clock_period(c)
+            .map(|(bn, bd)| (period / (bn as f64 / bd as f64)).round() as u32)
+            .unwrap_or(64)
+            .max(2);
+        if bits < 64 {
+            self.unimpl(format!(
+                "IDP channel {x}: a frame of {bits} bits (64 expected, HWR 12-6)"
+            ));
+        }
+        Some((o, period, bits))
     }
 
     // TRLC-LINKS: REQ-SIM-008, REQ-SIM-012
@@ -364,8 +397,8 @@ impl Adsp2146x {
             m => {
                 let n = [24usize, 20, 18, 16][(m - 4) as usize];
                 [
-                    fifo_word(word(half - n, n) << (32 - n), true),
-                    fifo_word(word(fb - n, n) << (32 - n), false),
+                    fifo_word(right_justified(&bits, (0, half), n) << (32 - n), true),
+                    fifo_word(right_justified(&bits, (half, fb), n) << (32 - n), false),
                 ]
             }
         };
@@ -442,7 +475,8 @@ impl Adsp2146x {
 
     // TRLC-LINKS: REQ-SIM-008
     fn idp_push(&mut self, x: usize, w: u32, link: &mut dyn CoreLink) {
-        if self.idp_dma_on(x) && self.idp_dma_word(x, w, link) {
+        if self.idp_dma_on(x) {
+            self.idp_dma_word(x, w, link);
             return;
         }
         if self.idp.fifo.len() >= 8 {
@@ -456,18 +490,19 @@ impl Adsp2146x {
     }
 
     // TRLC-LINKS: REQ-SIM-008
-    /// Moves a word to memory by DMA; false if the channel's DMA is finished.
-    fn idp_dma_word(&mut self, x: usize, w: u32, link: &mut dyn CoreLink) -> bool {
+    /// Moves a word to memory by DMA. Data of a channel whose DMA is finished "is ignored by
+    /// the DMA machine" (HWR 12-22, 12-23).
+    fn idp_dma_word(&mut self, x: usize, w: u32, link: &mut dyn CoreLink) {
         let raw = self.idp_smode(x) == 2 || self.idp_smode(x) == 3;
         let data = if raw || self.pdap_on(x) { w } else { w & !7 };
         if self.dv(CTL1) >> (16 + x) & 1 != 0 {
             self.idp_ping_pong_word(x, data, link);
-            return true;
+            return;
         }
         let x16 = x as u16;
         let c = self.dv(C + x16);
         if c == 0 {
-            return false;
+            return;
         }
         self.idp_dma_store((x, I + x16), data, link);
         self.dset(C + x16, c - 1);
@@ -476,7 +511,6 @@ impl Adsp2146x {
             self.dai_irq_event(10 + x as u32, true, link);
             self.dai_irq_event(10 + x as u32, false, link);
         }
-        true
     }
 
     // TRLC-LINKS: REQ-SIM-008
@@ -592,8 +626,8 @@ impl Adsp2146x {
     }
 
     // TRLC-LINKS: REQ-SIM-008
-    /// IDP_CTL0 written: IDP_CLROVR clears the overflows and the FIFO, disabling flushes the
-    /// FIFO (HWR 12-22).
+    /// IDP_CTL0 written: IDP_CLROVR clears the FIFO and the sticky overflow bits (HWR 12-23,
+    /// A-175), disabling flushes the FIFO only (12-22).
     fn idp_ctl0_written(&mut self, old: u32, v: u32, link: &mut dyn CoreLink) {
         if v & IDP_CLROVR != 0 {
             self.idp.ovf = 0;
@@ -602,7 +636,6 @@ impl Adsp2146x {
         }
         if old & IDP_EN != 0 && v & IDP_EN == 0 {
             self.idp.fifo.clear();
-            self.idp.ovf = 0;
         }
         self.idp_gtn(link);
         self.idp_restart(link);

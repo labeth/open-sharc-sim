@@ -462,7 +462,13 @@ pub(crate) struct SruState {
     flag_pin: [bool; 16],
     flag_rep: [Option<bool>; 16],
     irq_pin: [bool; 3],
+    /// Pins driven so far: FLAG0-3, then DAI 1-20 from [`DRIVEN_DAI`] and DPI 1-14 from
+    /// [`DRIVEN_DPI`].
+    driven: sim_board::driven::FirstTimes,
 }
+
+const DRIVEN_DAI: usize = 4;
+const DRIVEN_DPI: usize = DRIVEN_DAI + 21;
 
 impl SruState {
     // TRLC-LINKS: REQ-SIM-008
@@ -1118,6 +1124,13 @@ impl Adsp2146x {
         };
         let level_changed = *pl != l;
         let drv_changed = *pd != drv;
+        if drv {
+            let base = match port {
+                Port::Dai => DRIVEN_DAI,
+                Port::Dpi => DRIVEN_DPI,
+            };
+            self.sru.driven.note(base + p as usize, self.now, 0);
+        }
         *pl = l;
         *pd = drv;
         if (level_changed && drv) || drv_changed {
@@ -1205,6 +1218,9 @@ impl Adsp2146x {
         self.sru.flag_rep[n] = rep;
         if let Some(level) = rep {
             let at = self.now;
+            if n < 4 {
+                self.sru.driven.note(n, at, 0);
+            }
             self.out.push(Output::Flag {
                 at,
                 n: n as u8,
@@ -1258,6 +1274,27 @@ impl Adsp2146x {
             ));
         }
         self.sru_update(link);
+    }
+
+    // TRLC-LINKS: REQ-SIM-110
+    /// The FLAG, DAI and DPI pins the chip has driven so far. FLAG4-15 have no pins of their own:
+    /// they show as the DPI pin they are routed to.
+    pub fn driven_pins(&self) -> Vec<sim_board::driven::DrivenPin> {
+        let flags = (0..4).map(|n| (n, format!("FLAG{n}"), "core flag"));
+        let dai = (1..=20).map(|n| (DRIVEN_DAI + n, format!("DAI{n}"), "signal routing unit"));
+        let dpi = (1..=14).map(|n| (DRIVEN_DPI + n, format!("DPI{n}"), "signal routing unit"));
+        flags
+            .chain(dai)
+            .chain(dpi)
+            .filter_map(|(k, pin, by)| {
+                Some(sim_board::driven::DrivenPin {
+                    pin,
+                    at: self.sru.driven.get(k)?.0,
+                    by: by.to_string(),
+                    fight: None,
+                })
+            })
+            .collect()
     }
 
     // TRLC-LINKS: REQ-SIM-008

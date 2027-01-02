@@ -42,7 +42,7 @@ const SDRAM_21371: SdramSpec = SdramSpec {
 };
 
 /// ADSP-21489 SDR SDRAM controller parameters (214xx HWR rev 1.1, 4-31..4-43, 4-157..4-158,
-/// tables A-13..A-15, app. B; open question 59).
+/// tables A-13..A-15, app. B; open question 63).
 const SDRAM_21489: SdramSpec = SdramSpec {
     ctl_reset: 0x0102_000A,
     ctl_mask: 0xFFFF_FFF7, // bit 3 is reserved and resets high (HWR app. B)
