@@ -23,7 +23,7 @@ use crate::core::{CircBuf, CondSnap, PrevInsn, RegW};
 use crate::mem::BLOCK_SHORTS;
 use crate::mem::{self, InternalMem, Space};
 use crate::pe;
-use crate::regs::{mode1 as M1, mode2 as M2};
+use crate::regs::{mode1 as M1, mode2 as M2, sysctl as SC};
 use sharc_isa::{Addr, Insn, Kind, MoveReg, Op, Ureg};
 
 /// Direct-mapped block cache size (entries).
@@ -926,11 +926,14 @@ impl Sharc {
     /// empty); None when it must be built.
     fn cached_block(&mut self, k: usize, pc: u32) -> Option<Option<usize>> {
         let gen = self.side.mem.gen();
-        let xgen = self.side.ext.as_ref().and_then(|e| e.code_gen());
         let b = self.blocks[k].as_ref().filter(|b| b.pc == pc)?;
-        let current = match b.xgen {
-            Some(x) => Some(x) == xgen,
-            None => b.gen == gen,
+        // the external memory is asked for its generation only for its own code
+        let ext_gen = || self.side.ext.as_ref().and_then(|e| e.code_gen());
+        let xgen = b.xgen.and_then(|_| ext_gen());
+        let current = if b.xgen.is_some() {
+            b.xgen == xgen
+        } else {
+            b.gen == gen
         };
         if current {
             return Some((!b.ops.is_empty()).then_some(k));
@@ -1594,10 +1597,9 @@ impl Sharc {
     /// The state a block run starts with.
     fn block_run(&self, blk: &Block, budget: u64) -> BlockRun {
         let m1 = self.core.eff_mode1();
-        // SYSCTL.IMDW per block (constant in a quiet run)
-        let imdw: u8 = (0..4u32).fold(0, |m, b| {
-            m | (self.core.imdw(0x8_0000 + (b << 17)) as u8) << b
-        });
+        // SYSCTL.IMDW per block: no effect latency in a quiet run, which cannot change it
+        debug_assert!(self.core.latent.is_empty());
+        let imdw = ((self.core.sysctl / SC::IMDW0) & 0xF).to_le_bytes()[0];
         BlockRun {
             mode: self.mode(),
             cbuf: m1 & M1::CBUFEN != 0,
