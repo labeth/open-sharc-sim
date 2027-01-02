@@ -11,12 +11,6 @@
 | `model` | builds the engineering-model-go CLIs at a pinned commit (`EMG_COMMIT`), checks the behavior machines (`scripts/quint.sh check`), runs `model/generate.sh` (validation at the model's tier), the code health scan at tier product against `model/health-baseline.json` and `enghealth check` of the changed files against the base revision, and uploads the rendered documentation as the artifact `model-docs` |
 | `miri`, `coverage`, `kani` | weekly and on manual dispatch: Miri on the SHARC interpreter, line coverage, Kani proofs (`scripts/kani.sh --check`, which also fails when the committed `model/generated/kani/results.json` is not the record of the run) |
 
-## The model waits for its owner
-
-`model/` came from open-helix-sim with the crates. Its tier decision (ADR-SIM-MODEL-TIER) and the risk of decisions made
-by AI agents (RISK-SIM-AI-DECIDES) can be accepted only by the project owner, in this model. Until both are accepted the
-job `model` fails with `lifecycle.tier_decision_mismatch` and `acceptance.actor_not_person`, and with nothing else.
-
 ## Known debt
 
 `model/health-baseline.json` lists 12 findings on code health in 4 files below the floor of 10.0. They moved here with

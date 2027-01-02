@@ -98,13 +98,19 @@ assurance:
     statement: Under the AI decides option (ADR-SIM-MODEL-TIER), AI agents accept decisions and approve requirements of
       this model without a person's review first; a wrong design choice, or a requirement approved with a wrong or weakened
       meaning, then stands in the model and the code until the owner audits it.
-    status: open
+    status: accepted
     likelihood: medium
     impact: medium
-    response: mitigate
+    response: accept
     rationale: 'Every record an AI agent makes is listed as an acceptance.ai_decided warning for the owner''s audit; risks,
       threat scenarios, tier and information-class decisions and the tier decision itself stay accepted by a person only;
       the owner turns the option off with AI decides: no in ADR-SIM-MODEL-TIER.'
+    acceptedBy:
+      actor: '@labeth'
+      role: owner
+      date: '2027-01-02'
+      statement: 'The owner accepted RISK-SIM-AI-DECIDES on 2027-01-02, in conversation; an AI agent wrote it down.'
+      independence: other-person
   poamItems:
   - id: POAM-SIM-NO-REQUIREMENT
     riskRef: RISK-SIM-NO-REQUIREMENT

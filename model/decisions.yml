@@ -2,12 +2,12 @@ schemaVersion: 3
 decisions:
 - id: ADR-SIM-MODEL-TIER
   title: The simulator's engineering model is held to the product life-cycle tier
-  status: proposed
+  status: accepted
   date: '2027-01-02'
   context: 'The SHARC crates of open-helix-sim have one source, this repository, since 2027-01-02, and their requirements,
     units, state machines and decisions came with them. The model of open-helix-sim is at the product tier and refuses a
-    dependency below it. Written by an AI agent; no person has accepted it. Only the owner can: the AI decides option below
-    is on when the owner has accepted this decision and RISK-SIM-AI-DECIDES in this model.'
+    dependency below it. Written by an AI agent and accepted by the owner. The AI decides option below
+    is on while this decision and RISK-SIM-AI-DECIDES stay accepted by the owner in this model.'
   decision: 'The model declares its life-cycle tier in engmod.yml and requirement links are strict: every requirement realizes
     a capability of this model, is linked from code and tests (TRLC-LINKS), and is approved; a gap that cannot be closed
     yet is a POA&M item with its reason. The security bundle commits the model to control, risk and trust-boundary records
@@ -25,6 +25,13 @@ decisions:
     AI decides risk: RISK-SIM-AI-DECIDES
 
     '
+  acceptedBy:
+    actor: '@labeth'
+    role: owner
+    date: '2027-01-02'
+    statement: 'The owner accepted this decision, with its lines AI decides: yes and AI decides risk: RISK-SIM-AI-DECIDES,
+      on 2027-01-02, in conversation; an AI agent wrote it down.'
+    independence: other-person
   consequences:
   - Missing TRLC-LINKS markers and unlinked requirements are errors.
   - A requirement that open-helix-sim realizes as well stands in both models with the same identifier and the same text.
