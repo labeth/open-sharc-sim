@@ -80,6 +80,10 @@ impl<E> Scheduler<E> {
     }
     // TRLC-LINKS: REQ-SIM-021, REQ-SIM-022
     fn skip_cancelled(&mut self) {
+        // cores ask for the next event before every instruction; mostly nothing is cancelled
+        if self.cancelled.is_empty() {
+            return;
+        }
         while let Some(Reverse(e)) = self.heap.peek() {
             if self.cancelled.remove(&e.seq) {
                 self.heap.pop();

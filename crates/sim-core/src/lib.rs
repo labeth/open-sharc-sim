@@ -4,7 +4,6 @@
 
 pub mod clock;
 pub mod sched;
-pub mod sd;
 pub mod serial_flash;
 pub mod signal;
 #[cfg(feature = "snapshot")]

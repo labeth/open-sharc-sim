@@ -1,0 +1,17 @@
+[package]
+name = "sim-board"
+description = "What simulated boards share beyond time and signals: driven pins, a state as text, SD cards"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"], optional = true }
+sim-core = { path = "../sim-core" }
+
+[features]
+# Serialisable state (serde derives) for snapshots to file, and the state as text.
+snapshot = ["dep:serde", "sim-core/snapshot"]
+
+[lints]
+workspace = true

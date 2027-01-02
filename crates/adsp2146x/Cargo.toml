@@ -8,11 +8,12 @@ version.workspace = true
 [dependencies]
 serde = { version = "1", features = ["derive"], optional = true }
 sharc-chip = { path = "../sharc-chip" }
+sim-board = { path = "../sim-board" }
 sim-core = { path = "../sim-core" }
 
 [features]
 # Serialisable state (serde derives) for snapshots to file.
-snapshot = ["dep:serde", "sharc-chip/snapshot", "sim-core/snapshot"]
+snapshot = ["dep:serde", "sharc-chip/snapshot", "sim-board/snapshot", "sim-core/snapshot"]
 
 [lints]
 workspace = true
