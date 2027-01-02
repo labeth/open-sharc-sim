@@ -323,8 +323,11 @@ struct PollMark {
     reads: u64,
     epoch: u64,
     clock_reads: u64,
-    /// The core state with the running counters cleared.
-    core: Box<Core>,
+    /// The core state with the running counters cleared (shared: a mark is kept and
+    /// returned at once, see `poll_swap`, and a copy of the core is not small). None: the pass
+    /// that ended here could not repeat (`quiet_poll_pass`), so nothing is compared with this
+    /// visit; a loop that starts here is skipped one pass later.
+    core: Option<std::sync::Arc<Core>>,
     cycles: u64,
     insns: u64,
     iop_reads: u64,
@@ -344,11 +347,17 @@ struct PollMark {
 /// reads, no bus access or memory change but the pass's own stable reads (all seen here, none
 /// by single steps), no JIT instruction and no interrupt latched in between.
 fn same_poll_pass(p: &PollMark, now: &PollMark, iop: bool) -> bool {
+    p.epoch == now.epoch && quiet_poll_pass(p, now, iop)
+}
+
+// TRLC-LINKS: REQ-SIM-002
+/// `same_poll_pass` but for what happened around the core in between (the epoch: a bus event, a
+/// memory wait): the pass did nothing itself that keeps it from repeating.
+fn quiet_poll_pass(p: &PollMark, now: &PollMark, iop: bool) -> bool {
     let marks = |m: &PollMark| {
         (
             m.pc,
             m.addr,
-            m.epoch,
             m.clock_reads,
             m.jit,
             m.iop_writes,
@@ -1503,7 +1512,7 @@ impl Sharc {
         if at.iop && !self.note_poll_read(bus, addr) {
             return;
         }
-        let now = self.poll_mark(at.pc, addr);
+        let now = self.poll_visit(at, addr);
         let Some(p) = self.poll_swap(&now, at.iop) else {
             return;
         };
@@ -1545,9 +1554,32 @@ impl Sharc {
     }
 
     // TRLC-LINKS: REQ-SIM-002
-    /// The poll mark of this visit of `pc` (peripheral register `addr`).
+    /// The poll mark of this visit, with the core if the pass that ends here may repeat.
+    fn poll_visit(&self, at: PollAt, addr: u32) -> PollMark {
+        let now = self.poll_mark(at.pc, addr);
+        let core = self
+            .may_repeat(&now, at.iop)
+            .then(|| std::sync::Arc::new(self.poll_state()));
+        PollMark { core, ..now }
+    }
+
+    // TRLC-LINKS: REQ-SIM-002
+    /// The pass that ends at `now` may repeat, going by what it did itself: a loop whose last
+    /// pass met a bus event is skipped again without delay. Also at the first visit of a
+    /// peripheral read.
+    fn may_repeat(&self, now: &PollMark, iop: bool) -> bool {
+        let before = if iop {
+            let at = |m: &&PollMark| m.pc == now.pc && m.addr == now.addr;
+            self.poll.iter().find(at)
+        } else {
+            self.poll_br.as_ref()
+        };
+        before.map_or(iop, |p| quiet_poll_pass(p, now, iop))
+    }
+
+    // TRLC-LINKS: REQ-SIM-002
+    /// The poll mark of this visit of `pc` (peripheral register `addr`), without the core.
     fn poll_mark(&self, pc: u32, addr: u32) -> PollMark {
-        let core = Box::new(self.poll_state());
         let s = &self.side;
         PollMark {
             pc,
@@ -1555,7 +1587,7 @@ impl Sharc {
             reads: self.poll_reads,
             epoch: self.poll_epoch,
             clock_reads: self.clock_reads,
-            core,
+            core: None,
             cycles: s.cycles,
             insns: self.core.insns,
             iop_reads: s.iop_reads,
@@ -1596,6 +1628,7 @@ impl Sharc {
         if !same_poll_pass(p, now, at.iop) {
             return None;
         }
+        let (was, is) = (p.core.as_ref()?, now.core.as_ref()?);
         let limit = self.stable_limit(p, now, at.limit)?;
         let period = now.cycles - p.cycles;
         let per_insns = now.insns - p.insns;
@@ -1603,8 +1636,8 @@ impl Sharc {
         let mut k = limit.saturating_sub(now.cycles) / period;
         // a counting delay loop changes one register: `top: Rn = Rn - Rm; IF GT JUMP top`
         let mut count = None;
-        if p.core != now.core {
-            let cd = self.countdown(at.pc, &p.core, &now.core);
+        if was != is {
+            let cd = self.countdown(at.pc, was, is);
             let (rn, left) = cd.filter(|_| !at.iop)?;
             k = k.min(left);
             count = Some(rn);
