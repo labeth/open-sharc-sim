@@ -90,7 +90,8 @@ fn fir_single_channel_window_and_writeback() {
 #[test]
 fn fir_acc0_is_one_request_per_completion() {
     // ACC0I on P15I (PICR2 bits 19-15 = 0x1B), two channels, FIRDMASTAT not read in between: one
-    // latch, no held line (origin in acc.rs: learnt from the maker's DSP firmware).
+    // latch, no held line (acc.rs: observed in the simulator with the maker's DSP
+    // firmware, not in a public manual, not confirmed on hardware).
     let mut t = T::noboot();
     let v = t.rd(0x2202);
     t.wr(0x2202, (v & !(0x1F << 15)) | (0x1B << 15));

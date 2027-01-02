@@ -24,6 +24,12 @@ linker files, disassembly or copied tables enter this repository. Every such fac
 marked in code and documentation as observed, naming the tool and version, and stating that it
 is not in a public manual and not confirmed on hardware.
 
+One thing may also be learnt from running a maker's firmware in the simulator: how the **chip** behaves
+where its manual is silent or unclear. Such a behaviour may be implemented when it is marked in
+code and documentation as observed in the simulator with the maker's firmware, not in a public
+manual and not confirmed on hardware. Never code, data, names or addresses of a firmware, nor how
+the firmware itself works.
+
 Every behaviour cites its source document and section in a comment (e.g. `// PGR 9-12`,
 `// HWR 7-63`). Unknown behaviour is reported loudly (`unimpl!`) rather than guessed;
 ambiguities go to `docs/open-questions.md` with the page.

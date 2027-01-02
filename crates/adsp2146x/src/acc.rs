@@ -27,9 +27,9 @@
 //! at the end of each channel with FIR_CCINTR/IIR_CCINTR, and when all channels are done
 //! (HWR 7-47 "This interrupt is generated at the end of each channel ... when all the channels
 //! are complete"). The FIRDMASTAT/IIRDMASTAT bits stay sticky until read (ROC), but the request
-//! is not held until that read. This was learnt from the maker's DSP firmware (3.80), run in the
-//! simulator, which does not work with a held request; it was not measured on a unit. A request
-//! held until the read would come again after every RTI and starve all lower
+//! is not held until that read. Observed in the simulator with the maker's DSP firmware (3.80),
+//! which does not work with a held request; not in a public manual, not confirmed on hardware.
+//! A request held until the read would come again after every RTI and starve all lower
 //! priorities. ACC1I (MAC status) stays a level from the sticky MAC status: HWR 7-48 describes
 //! it as generated continuously until a later iteration clears it. Neither is verified on a
 //! unit.
