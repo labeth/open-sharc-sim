@@ -1,0 +1,261 @@
+schemaVersion: 3
+decisions:
+- id: ADR-SIM-MODEL-TIER
+  title: The simulator's engineering model is held to the product life-cycle tier
+  status: proposed
+  date: '2027-01-02'
+  context: 'The SHARC crates of open-helix-sim have one source, this repository, since 2027-01-02, and their requirements,
+    units, state machines and decisions came with them. The model of open-helix-sim is at the product tier and refuses a
+    dependency below it. Written by an AI agent; no person has accepted it. Only the owner can: the AI decides option below
+    is on when the owner has accepted this decision and RISK-SIM-AI-DECIDES in this model.'
+  decision: 'The model declares its life-cycle tier in engmod.yml and requirement links are strict: every requirement realizes
+    a capability of this model, is linked from code and tests (TRLC-LINKS), and is approved; a gap that cannot be closed
+    yet is a POA&M item with its reason. The security bundle commits the model to control, risk and trust-boundary records
+    for its external interfaces.
+
+
+    Tier: Product
+
+
+    Bundles: Foundation, Security
+
+
+    AI decides: yes
+
+    AI decides risk: RISK-SIM-AI-DECIDES
+
+    '
+  consequences:
+  - Missing TRLC-LINKS markers and unlinked requirements are errors.
+  - A requirement that open-helix-sim realizes as well stands in both models with the same identifier and the same text.
+- id: ADR-SIM-SHARED-SHARC-ISA
+  title: The SHARC core uses the toolchain's instruction-set tables
+  status: accepted
+  date: '2026-11-26'
+  context: The simulator's SHARC core and the open-sharc-toolchain both need SHARC decode tables, operand fields and assembly
+    syntax; two copies would drift and a fix would reach only one of them. Moved from open-helix-sim on 2027-01-02 with
+    the code it is about; an acceptance recorded here was given there.
+  decision: The sharc crate depends on open-sharc-toolchain's sharc-isa crate (by path in the workspace) for decoding and
+    disassembly; execution semantics stay in the simulator. In the engineering model FU-SHARC depends on tc::IF-TC-ISA-API
+    through the dependency on the toolchain model, resolved locally with an engmod.work.yml above the checkout.
+  consequences:
+  - An ISA fix reaches the simulator and the toolchain at once.
+  - A shared misreading of the manual passes the end-to-end tests of both, so decode is also tested against the PGR examples
+    directly (RISK-SIM-ORACLE-SHARED-BUG).
+  - Validating the simulator model needs the toolchain model (the workspace file or a published module).
+- id: ADR-SIM-SHARCPLUS-LOOP-EXIT
+  title: SHARC+ counter loops end with the flush of their loop mode
+  status: accepted
+  date: '2026-12-05'
+  acceptedBy:
+    actor: '@labeth'
+    role: owner
+    date: '2026-12-05'
+    statement: ADR-SIM-SHARCPLUS-LOOP-EXIT is accepted by the owner on 2026-12-05.
+    independence: other-person
+  context: The SHARC+ timing model charged the eleven-cycle loop exit flush (PRM table 4-41) only to counter loops of 1,
+    2 or 4 instructions and nothing to longer ones, whatever the DO's mode bit 23. The PRM (4-33..4-37) has E2-active loops
+    (bit 23 clear, or MODE2.SLOWLOOP set) flush eleven cycles at every termination and F1-active loops (bit 23, `(F)`, which
+    the toolchain now emits, ADR-TC-SHARCPLUS-F1-LOOPS) end without overhead, except loops whose fully unrolled length is
+    below eleven instructions, which always run E2-active. Moved from open-helix-sim on 2027-01-02 with the code it is about;
+    an acceptance recorded here was given there.
+  decision: 'Proposed: the SHARC+ core records each DO''s mode bit and initial count with its loop stack entry and charges
+    a counter loop exit eleven cycles unless it is F1-active (bit 23 set, MODE2.SLOWLOOP clear, length x count of at least
+    eleven); arithmetic loops keep their eleven. An `(F)` loop with a change of flow, IDLE, DO or IF NOT LCE among its last
+    eleven instructions is a loop rule violation (F1LoopFlow, undefined: strict mode stops). The ADSP-2146x model is unchanged
+    (its golden snapshot bytes are the same).'
+  consequences:
+  - SHARC+ cycle counts of code without `(F)` loops rise by eleven per loop termination (all E2-active loops longer than
+    four instructions); `(F)` loops of 1, 2 or 4 instructions with a large count lose their eleven.
+  - 'Open: whether `(F)` loops of 1, 2 or 4 instructions with a large count flush on silicon (toolchain open question #sp-f1-short);
+    the model follows PRM 4-37.'
+  - sharc-wcet's SHARC+ loop exit cost (sharc_isa::machine Flow::CounterLoopExit) still has the old rule; the toolchain
+    should take the loop mode into its flow cost so both agree.
+- id: ADR-SIM-SHARCPLUS-PM-CONFLICT
+  title: SHARC+ PM-bus conflict with fetch n+5 and cross-PE transfer stall
+  status: accepted
+  date: '2026-12-07'
+  acceptedBy:
+    actor: claude-opus-5-6
+    role: ai-decides
+    date: '2026-12-07'
+    statement: 'Accepted by an AI agent on 2026-12-07, which the owner allowed in general; the owner did not see this decision.
+      Options: keep the rule of the ADSP-2146x (conflict with the fetch of n+2); the rule of the SHARC+ reference (n+5)
+      with the cross-PE stall (chosen).'
+  context: The SHARC+ core applied the ADSP-2146x PM-bus / instruction-fetch conflict rule unchanged (fetch of n+2, PGR
+    4-80), and did not delay a fresh two-cycle result moved to the other PE's data registers. The SHARC+ Core Programming
+    Reference rev 1.5 keeps the 32-entry instruction-conflict cache (pp. 4-48..4-50, figure 4-9, table 1-1) but puts the
+    conflicting fetch at n+5 (table 4-19), and table 4-43 row 1 delays a floating-point compute or multiplier result moved
+    to any register outside the relevant PE. Moved from open-helix-sim on 2027-01-02 with the code it is about; an acceptance
+    recorded here was given there.
+  decision: 'The SHARC+ core looks up the instruction five fetches later on the fetched path (delay slots, back to the innermost
+    loop''s top while it goes back) in the conflict cache for PM-bus data accesses and the DM fetch-block conflict (REQ-SIM-108),
+    and charges one stall for a register transfer of a fresh two-cycle result to a register outside its PE, including R
+    to S, S to R and the Rd <-> Sc swap (REQ-SIM-109). The ADSP-2146x model is unchanged (n+2; its golden snapshot passes).
+    Ambiguities: docs/open-questions.md #sp-pm-conflict, #sp-xfer.'
+  consequences:
+  - Golden SHARC+ cycle expectations change (asm-ref-plus biquad hand asm 57.2 -> 60.0 cycles/sample, FIR 39.5 -> 40.0;
+    compiled C unchanged); outputs are bit-identical.
+  - The SHARC+ conflict stalls are real, not a model artefact; hand schedules tuned for n+2 should be re-tuned for n+5.
+  - The toolchain's SharcPlus machine model has no PM-conflict cost; sharc-wcet and the scheduler do not see it yet.
+- id: ADR-SIM-POLL-COPY
+  title: The core is copied for poll detection only when a pass may repeat
+  status: proposed
+  date: '2027-01-02'
+  context: The SHARC core skips the passes of a polling loop that repeat exactly. To see a repeat it kept a copy of the
+    whole core state at every backward jump and every peripheral read. In the DSP engine, where most backward jumps are
+    of computing loops, these copies and their comparisons were among the largest costs of a run. Moved from open-helix-sim
+    on 2027-01-02 with the code it is about; an acceptance recorded here was given there.
+  decision: A pass that itself read the clock, wrote memory or touched the bus cannot repeat, whatever the core state. The
+    copy is made only when a pass did none of this. At the first visit of a peripheral read it is made as before. Written
+    by an AI agent; the owner has not reviewed it.
+  consequences:
+  - A loop at a backward jump may be skipped one pass later than before. That pass is executed instead, with the same result,
+    cycle count and state (ADR-SIM-PERF-EQUIVALENCE).
+  - Two counters of the simulator itself differ, which are no part of the simulated state seen by a program. They are the
+    passes skipped (stats.polled) and the peripheral reads executed (iop_reads, which a snapshot holds).
+- id: ADR-SIM-PICOSECOND-QUANTUM
+  title: Picosecond global time and quantum co-simulation
+  status: accepted
+  date: '2026-11-26'
+  context: Five cores and many peripherals run from unrelated clocks (host 204 MHz, SHARC CCLK per PMCTL, panel per its
+    PLL, audio and USB clocks). Integer nanoseconds cannot represent these periods exactly; lock-step per-cycle simulation
+    is too slow; free-running threads are not reproducible. Copied from open-helix-sim on 2027-01-02 with the code it is
+    about; an acceptance recorded here was given there.
+  decision: Global time is u64 picoseconds; each chip clock converts cycles to and from ps exactly. The board advances all
+    chips in quanta (default 1 us, shortened near a pending cross-chip event) in a fixed order. Chips exchange only timestamped
+    sim-core signals; synchronous exchanges (SPI full duplex, I2C ACK) call the peer directly through the board, which is
+    never more than one quantum behind. Timing is cycle-approximate - per-instruction cycle counts from the TRMs - with
+    every unmodelled effect and its bound stated in the crate documentation.
+  consequences:
+  - Runs are bit-reproducible (REQ-SIM-020, REQ-SIM-021) and cross-chip latency is bounded by one quantum (REQ-SIM-013).
+  - A shorter quantum trades speed for closer cross-chip timing; the quantum is a configuration value that is part of a
+    run's identity.
+  - 2^64 ps is about 213 days of simulated time.
+- id: ADR-SIM-FRAME-AUDIO
+  title: Frame-level audio signals
+  status: accepted
+  date: '2026-11-26'
+  context: Audio runs over SPORT/TDM and I2S at 48 kHz with up to 8 slots and 32-bit words; modelling each bit-clock edge
+    as an event would dominate run time, while firmware observes only words, frame syncs and DMA completion. Copied from
+    open-helix-sim on 2027-01-02 with the code it is about; an acceptance recorded here was given there.
+  decision: An audio interface exchanges one timestamped signal per frame (all slots of one frame-sync period). Receivers
+    expose word arrival and status at the times the programmed clocks give; the bit level is not modelled.
+  consequences:
+  - Audio costs one event per frame per link (REQ-SIM-050).
+  - Bit-level effects (bit slips, mid-frame clock changes, frame-sync polarity glitches) are out of scope and listed as
+    unmodelled; frame timing stays within one bit clock.
+- id: ADR-SIM-PROVENANCE-SPLIT
+  title: The maker's firmware and what is learnt from it
+  status: accepted
+  date: '2026-11-26'
+  context: The real workload is the vendor's firmware, which is the best test of fidelity, but its code, data, strings,
+    symbol names and addresses may not enter a public repository. Copied from open-helix-sim on 2027-01-02 with the code
+    it is about; an acceptance recorded here was given there.
+  decision: The repository models hardware and runs whatever firmware the user supplies. Until December 2026 the rule was
+    that nothing seen only in the maker's firmware is modelled before a public source or a measurement confirms it; it was
+    not always kept. The owner decided on 28 December 2026, in conversation, that facts learnt from the maker's firmware
+    may stand here where the text names that origin. Checks that run the maker's firmware are not in this repository, so
+    others cannot repeat them. A search for the maker's names, strings and code addresses is made before a push.
+  consequences:
+  - Tests in the repository use manual examples, synthetic programs and own firmware only (REQ-SIM-073).
+  - A behaviour seen only in the maker's firmware names that origin and is not verified until a public source or a measurement
+    on a unit confirms it.
+- id: ADR-SIM-PERF-EQUIVALENCE
+  title: Speed-ups only with an exact-equivalence test against plain stepping
+  status: accepted
+  date: '2026-11-27'
+  context: Two SHARCs at 450 MHz and the host cores make full-board runs slow (well below real time). Caches, fast-forwarding
+    and batching speed runs up but can change results if they are wrong, which would break determinism and fidelity (REQ-SIM-020,
+    REQ-SIM-001). Copied from open-helix-sim on 2027-01-02 with the code it is about; an acceptance recorded here was given
+    there.
+  decision: 'Every speed-up keeps the simulated result bit for bit and comes with a test that compares it with plain per-instruction
+    stepping: the Arm basic-block cache (IT blocks resolved at build time, invalidated per 256-byte code line), polling-loop
+    detection and idle fast-forward to the next wake deadline, the SHARC decode cache, change-driven evaluation (GIMA, RIT,
+    SCT) and burst replay of SSP DMA. A speed-up that changes timing at all (SSP burst mode) is off by default and switched
+    on explicitly (--ssp-burst). Plain-memory fast paths use unsafe only behind a documented constructor contract.'
+  consequences:
+  - Speed-ups never change a run's result unless the user opts in to one that is documented as timing-changing.
+  - docs/performance.md records the measurements and the hot spots.
+- id: ADR-SIM-OPTIONAL-JIT
+  title: Optional Cranelift JIT tiers behind a feature, checked against the interpreter
+  status: accepted
+  date: '2026-11-27'
+  context: Full-board runs with two SHARC DSPs are far below real time; hot hardware-loop bodies dominate. A JIT compiles
+    them to host code; writing an own code generator is a large effort, Cranelift is a mature permissively licensed one
+    (Apache-2.0 WITH LLVM-exception). Copied from open-helix-sim on 2027-01-02 with the code it is about; an acceptance
+    recorded here was given there.
+  decision: The sharc and armv7m crates have optional JIT tiers (cargo feature jit) built on Cranelift for hardware-loop
+    bodies and hot blocks, above the predecoded block tier. The interpreter stays the reference; each tier has differential
+    tests against it, and the feature is off unless enabled.
+  consequences:
+  - Default builds and CI results do not depend on the JIT; enabling it must not change a run's result (ADR-SIM-PERF-EQUIVALENCE).
+  - Cranelift and its dependencies are recorded in docs/third-party.md and allowed by deny.toml.
+- id: ADR-SIM-KANI-PROOFS
+  title: Kani proofs for pure address, decode and parsing code, recorded as model evidence
+  status: accepted
+  date: '2026-12-02'
+  acceptedBy:
+    actor: ACT-OWNER
+    date: '2026-12-03'
+    statement: 'The owner accepted this decision on 2026-12-03, in conversation; an AI agent wrote it down: every code health
+      baseline and Kani decision of the engineering-model upgrade is accepted.'
+    independence: other-person
+  context: 'Owner request (2026-12-02): turn on Kani and the code-health checks with the engineering model at its latest
+    version. Unit and differential tests check examples; the SHARC address arithmetic, the internal memory map and the USB/IP
+    parser take every value of their inputs, and the parser takes bytes from the network. Copied from open-helix-sim on
+    2027-01-02 with the code it is about; an acceptance recorded here was given there.'
+  decision: Kani harnesses in src/proofs.rs of each crate, under cfg(kani), prove properties of pure functions for every
+    input within stated bounds (no stubs). scripts/kani.sh runs them one crate at a time and records each run with engkani
+    record in model/generated/kani/results.json, which the trace reads as analysis evidence. CI runs them in a weekly job
+    and checks the committed record.
+  consequences:
+  - A change to a crate with harnesses makes its record stale until scripts/kani.sh is run again.
+  - Code that needs the whole simulator state (the executors, the board) stays covered by tests, not proofs.
+  - The SHARC decoder is the toolchain's sharc-isa crate and is proved there; a harness over every 48-bit word through the
+    whole form table did not finish in 25 minutes here.
+- id: ADR-SIM-NO-REQUIREMENT-DEFERS
+  title: Per-file defers replace the code-wide TRLC-LINKS defer
+  status: accepted
+  date: '2026-12-04'
+  acceptedBy:
+    actor: '@labeth'
+    role: owner
+    date: '2026-12-04'
+    statement: ADR-SIM-NO-REQUIREMENT-DEFERS is accepted by the owner on 2026-12-04.
+    independence: other-person
+  context: 'POAM-SIM-HELPER-MARKERS deferred code.missing_trlc_link for the whole code tree. Every function now carries
+    TRLC-LINKS to the requirement it implements or verifies, except the functions of 17 files that serve no approved requirement
+    (debugger and profiler, speed counters and benchmarks, semihosting, the web UI display and synth, the lint ratchet).
+    engineering-model-go v0.14.2 matches a located defer (code and file path) against findings whose path carries a line
+    list, so POAM-SIM-NO-REQUIREMENT defers exactly those 17 files. enghealth check against main reports the new item as
+    a policy weakening, although it narrows the defer from every file to 17: a known engine bug (a removed code-wide defer
+    is not set against the new located ones). Copied from open-helix-sim on 2027-01-02 with the code it is about; an acceptance
+    recorded here was given there.'
+  decision: 'Proposed, not accepted: record POAM-SIM-NO-REQUIREMENT as intended and name this decision as health.policyDecision
+    in engmod.yml (in place of DEC-SIM-HEALTH-BASELINE, whose baseline it does not change), so that enghealth check against
+    a base with the code-wide defer passes.'
+  consequences:
+  - Until the owner accepts it, enghealth check --base main reports the one weakening; against later bases it does not appear.
+  - A new function without TRLC-LINKS outside the 17 files is an error in engdoc.
+  - The owner decides per file whether a requirement is missing or the code goes.
+- id: ADR-SIM-HEALTH-DEBT-RELEASE
+  title: The code health findings of the first public state are recorded as debt
+  status: accepted
+  date: '2026-12-28'
+  acceptedBy:
+    actor: ACT-OWNER
+    date: '2026-12-28'
+    statement: 'The owner accepted this decision on 2026-12-28, in conversation; an AI agent wrote it down: the findings
+      are recorded openly as known debt. The owner did not review the single findings.'
+    independence: other-person
+  context: enghealth scan reports 100 findings in 32 files below the floor of 10.0 that the committed baseline does not
+    hold. DEC-SIM-HEALTH-BASELINE accepted what existed when the check was turned on; its list has since become empty, and
+    these came later. Until they are recorded or mended the job model is red on every push. Written by an AI agent; no person
+    has reviewed the single findings. Copied from open-helix-sim on 2027-01-02 with the code it is about; an acceptance
+    recorded here was given there.
+  decision: 'Record these 100 findings in model/health-baseline.json, written by enghealth baseline write at tier product.
+    No limit changes: a new or worsened finding is an error, and the list may only shrink.'
+  consequences:
+  - The findings still count in the score, and each is mended when its code is next changed for another reason.
+  - Accepting this decision was the owner's call; the owner accepted it on 2026-12-28 (acceptedBy).

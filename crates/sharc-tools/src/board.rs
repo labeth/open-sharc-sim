@@ -74,39 +74,51 @@ fn width(w: DmaWidth) -> Width {
 }
 
 impl CoreLink for Link<'_> {
+    // TRLC-LINKS: REQ-SIM-021
     fn now(&self) -> Ps {
         self.0.now()
     }
+    // TRLC-LINKS: REQ-SIM-008
     fn dma_read(&mut self, addr: u32, w: DmaWidth) -> Option<u64> {
         self.0.dma_read(addr, width(w))
     }
+    // TRLC-LINKS: REQ-SIM-008
     fn dma_write(&mut self, addr: u32, w: DmaWidth, v: u64) -> bool {
         self.0.dma_write(addr, width(w), v)
     }
+    // TRLC-LINKS: REQ-SIM-008
     fn irq_line(&mut self, p: u8, level: bool) {
         self.0.irq_line(p, level)
     }
+    // TRLC-LINKS: REQ-SIM-008
     fn irq_latch(&mut self, p: u8) {
         self.0.irq_latch(p)
     }
+    // TRLC-LINKS: REQ-SIM-008
     fn irq_pin(&mut self, irq: u8, level: bool) {
         self.0.irq_pin(irq, level)
     }
+    // TRLC-LINKS: REQ-SIM-008
     fn sysctl(&self) -> u32 {
         self.0.sysctl
     }
+    // TRLC-LINKS: REQ-SIM-012
     fn clock_changed(&mut self, hz: u64) {
         self.0.clock_changed(hz)
     }
+    // TRLC-LINKS: REQ-SIM-015
     fn boot_idle(&mut self) {
         self.0.boot_idle()
     }
+    // TRLC-LINKS: REQ-SIM-008
     fn sperri(&mut self, level: bool) {
         self.0.sperri(level)
     }
+    // TRLC-LINKS: REQ-SIM-008
     fn flag_pins(&mut self, levels: u16) {
         self.0.flag_pins(levels)
     }
+    // TRLC-LINKS: REQ-SIM-050
     fn audio_peer(&mut self, _: u8) -> Option<&mut dyn AudioPeer> {
         match self.1.audio.as_mut() {
             Some(peer) => Some(peer.as_mut()),
@@ -248,32 +260,41 @@ impl Board {
 }
 
 impl SharcBus for Board {
+    // TRLC-LINKS: REQ-SIM-008
     fn iop_read(&mut self, addr: u32, side: &mut CoreSide) -> u32 {
         self.chip.iop_read(addr, &mut Link(side, &mut self.peers))
     }
+    // TRLC-LINKS: REQ-SIM-008
     fn iop_write(&mut self, addr: u32, v: u32, side: &mut CoreSide) {
         self.chip
             .iop_write(addr, v, &mut Link(side, &mut self.peers))
     }
+    // TRLC-LINKS: REQ-SIM-008
     fn iop_stall(&mut self, addr: u32, write: bool) -> bool {
         self.chip.iop_stall(addr, write)
     }
+    // TRLC-LINKS: REQ-SIM-008
     fn read_is_pure(&mut self, addr: u32) -> bool {
         self.chip.read_is_pure(addr)
     }
+    // TRLC-LINKS: REQ-SIM-008
     fn iop_stable_until(&mut self, addr: u32) -> Option<Ps> {
         self.chip.iop_stable_until(addr)
     }
+    // TRLC-LINKS: REQ-SIM-011
     fn internal_dma_from(&mut self, now: Ps) -> Option<Ps> {
         self.chip.internal_dma_from(now)
     }
+    // TRLC-LINKS: REQ-SIM-011
     fn block_conflict(&mut self, addr: u32, at: Ps) -> bool {
         self.chip.core_block_conflict(addr, at)
     }
+    // TRLC-LINKS: REQ-SIM-008
     fn ext_enabled(&mut self, addr: u32, write: bool, side: &mut CoreSide) -> bool {
         self.chip
             .ext_access(addr, write, &mut Link(side, &mut self.peers))
     }
+    // TRLC-LINKS: REQ-SIM-011
     fn ext_wait(&mut self, acc: ExtTiming, side: &mut CoreSide) -> Ps {
         let kind = match acc.k {
             ExtAccess::Read => ExtKind::Read,
@@ -283,13 +304,16 @@ impl SharcBus for Board {
         self.chip
             .ext_core_time((acc.addr, kind), acc.at, &mut Link(side, &mut self.peers))
     }
+    // TRLC-LINKS: REQ-SIM-008
     fn flag_out(&mut self, n: u8, level: Option<bool>, side: &mut CoreSide) {
         self.chip
             .flag_out(n, level, &mut Link(side, &mut self.peers));
     }
+    // TRLC-LINKS: REQ-SIM-021
     fn next_event(&mut self) -> Option<Ps> {
         self.chip.next_event()
     }
+    // TRLC-LINKS: REQ-SIM-021
     fn run_until(&mut self, t: Ps, side: &mut CoreSide) {
         self.chip.run_until(t, &mut Link(side, &mut self.peers));
     }

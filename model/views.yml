@@ -1,0 +1,51 @@
+schemaVersion: 3
+views:
+- id: VIEW-SYSTEM
+  kind: architecture-intent
+  roots:
+  - FG-SIM-FOUNDATION
+  - FG-SIM-CORES
+  - FG-SIM-CHIPS
+  - FG-SIM-TOOLS
+  authoredStatus: in-review
+  authoredStatusExplanation: Crate split per docs/architecture.md.
+- id: VIEW-COMMUNICATION
+  kind: communication
+  roots:
+  - IF-SIGNALS
+  - IF-CPU-PORT
+  - IF-GDB-RSP
+  - IF-TRACE
+  - IF-SHARC-CORE
+  - IF-ADSP2146X-PERIPH
+  excludeKinds:
+  - referenced_element
+- id: VIEW-DEPLOYMENT
+  kind: deployment
+  roots:
+  - DEP-DEV-PC
+- id: VIEW-RUN-FLOW
+  kind: interaction-flow
+  roots:
+  - FLOW-CHIP-STEP
+- id: VIEW-RUN-STATES
+  kind: state-lifecycle
+  roots:
+  - STATE-SHC-INVALID
+- id: VIEW-VERIFICATION
+  kind: security
+  roots:
+  - CTRL-VER-MANUAL-TESTS
+  - CTRL-VER-DIFFERENTIAL
+  - CTRL-VER-OWN-FIRMWARE
+  - CTRL-PROVENANCE-SCAN
+  - CTRL-DETERMINISM-CHECK
+  authoredStatus: draft
+  authoredStatusExplanation: Verification strategy and provenance controls with their risks.
+- id: VIEW-TRACEABILITY
+  kind: traceability
+  roots:
+  - FU-SHARC
+  - FU-ADSP2146X
+  - FU-SIM-CORE
+  maxDepth: 1

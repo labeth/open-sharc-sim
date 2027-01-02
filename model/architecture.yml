@@ -1,0 +1,215 @@
+schemaVersion: 3
+architecture:
+  functionalGroups:
+  - id: FG-SIM-FOUNDATION
+    name: Foundation
+    description: Time base, clocks, scheduler, inter-chip signal types and tracing shared by every crate.
+    prose: Time base, clocks, scheduler, inter-chip signal types and tracing shared by every crate.
+  - id: FG-SIM-CORES
+    name: Processor cores
+    description: The instruction-set interpreters of the Arm Cortex-M cores and the SHARC DSP core.
+    prose: The instruction-set interpreters of the Arm Cortex-M cores and the SHARC DSP core.
+  - id: FG-SIM-CHIPS
+    name: On-chip peripherals and off-chip devices
+    description: Register-exact models of the LPC4350, panel MCU and ADSP-2146x peripherals, and the off-chip parts on the
+      board.
+    prose: Register-exact models of the LPC4350, panel MCU and ADSP-2146x peripherals, and the off-chip parts on the board.
+  - id: FG-SIM-TOOLS
+    name: Developer tools
+    description: Disassembler, assembler and image tools shipped with the simulator.
+    prose: Disassembler, assembler and image tools shipped with the simulator.
+  functionalUnits:
+  - id: FU-SIM-CORE
+    name: Simulation foundation
+    group: FG-SIM-FOUNDATION
+    prose: 'sim-core: picosecond time (Ps), clocks converting cycles to and from ps exactly, the deterministic event scheduler,
+      the signal types chips exchange (GPIO level, UART character, SPI word, I2C event, I2S/TDM audio frame, USB packet),
+      serial-flash and USB port traits, and tracing. sim-board: the pins a chip has driven, a state as text and the SD card
+      on a bus.'
+    tags:
+    - crate:sim-core
+    - crate:sim-board
+  - id: FU-SHARC
+    name: SHARC core
+    group: FG-SIM-CORES
+    prose: 'sharc: the cores of the ADSP-2137x, ADSP-2146x, ADSP-2148x and of the SHARC+ ADSP-2156x: decoder, disassembler
+      and executor (SISD and SIMD, both processing elements, 32/40-bit floating point, DAGs with circular buffers and bit
+      reversal, program sequencer, loop and status stacks, interrupts, core timer). Coverage: core state, register bits,
+      40-bit float ALU, multiplier (80-bit MR, SAT/RND), shifter with bit FIFO, DAGs (circular, bit reverse), stacks, sequencer
+      with delay slots, loops, interrupts, timer, SIMD moves, internal memory map and aliasing; PGR example tests. Documented
+      in: crates/sharc/README.md. sharc-chip describes each chip as data.'
+    tags:
+    - crate:sharc
+    - crate:sharc-chip
+  - id: FU-ADSP2146X
+    name: ADSP-2146x peripherals
+    group: FG-SIM-CHIPS
+    prose: 'adsp2146x: SHARC on-chip peripherals: PICR, PMCTL/PLL, SPI/SPIB, IOP DMA, SRU/SRU2, DAI/DPI, SPORT0-7, PCG,
+      ASRC, S/PDIF, timers, UART, TWI, link ports, MTM, FIR/IIR/FFT accelerators, external port (AMI, DDR2), and SPI-slave
+      boot per the loader manual. Coverage: DMA, IRQ, SRU, system registers, SPI and SPI slave boot, MTM, PCG A-D, SPORT0-7
+      (standard, I2S, left-justified, TDM, packed, DMA chaining, companding) with frame-level audio exchange. Not modelled:
+      pin electrical behaviour. Open questions: docs/open-questions.md.'
+    tags:
+    - crate:adsp2146x
+  - id: FU-GDB
+    name: GDB remote stub
+    group: FG-SIM-CORES
+    prose: 'The GDB remote serial protocol stub of a SHARC core (sharc gdb.rs): registers, memory, breakpoints, watchpoints,
+      single step and continue. The boards serve it on a port.'
+    tags:
+    - crate:sharc
+    - module:gdb
+  - id: FU-TOOLS
+    name: Developer tools
+    group: FG-SIM-TOOLS
+    prose: 'sharc-tools: sharc-dbg (run and debug), sharc-dis (disassembler over the sharc-isa tables of the toolchain)
+      and sharc-runlog-diff (the fast tiers against the reference, instruction by instruction).'
+    tags:
+    - crate:sharc-tools
+  - id: FU-SIM-POLICY
+    name: Repository policy checks
+    group: FG-SIM-TOOLS
+    prose: 'repo-policy: tests run in CI that check the repository against its own rules: the licence of every package and
+      file, the LICENSE text, every registry dependency recorded in docs/third-party.md, no vendor or vendor-product names
+      (by hash), no firmware images, vendor tool output, captures, impulse responses or build directories, and a source
+      citation in every modelling source file (exempt files listed with reasons).'
+    tags:
+    - crate:repo-policy
+  contract:
+    provides:
+    - id: CAP-SIM-FIDELITY
+      kind: capability
+      note: Execute firmware with the behaviour the public manuals define - instruction-exact cores, register-exact peripherals
+        and cycle-approximate timing within stated bounds - and report every unmodelled behaviour instead of guessing.
+    - id: CAP-SIM-DETERMINISM
+      kind: capability
+      note: Produce bit-identical results for identical firmware, inputs, configuration and simulator version.
+    - id: CAP-SIM-USER-FIRMWARE
+      kind: capability
+      note: Run whatever firmware the user supplies (an update package they own or their own builds) through the board's
+        real boot path, without vendor files in the repository or the build.
+    - id: CAP-SIM-OBSERVABILITY
+      kind: capability
+      note: Make everything observable - instruction, peripheral and signal traces, the display and a GDB stub per core.
+    - id: CAP-SIM-AUDIO
+      kind: capability
+      note: Feed audio into the board's inputs and record its outputs, from files and later live audio.
+    - id: CAP-SIM-USB
+      kind: capability
+      note: Expose the simulated USB device to the developer's PC over USB/IP and to an in-process test host.
+    - id: CAP-SIM-PROVENANCE
+      kind: capability
+      note: Contain only behaviour derived from public documentation and the open-helixlt specifications, each behaviour
+        citing its source.
+    - id: CAP-SIM-CONFIDENCE
+      kind: capability
+      note: Let a developer validate firmware here before it touches a unit, with 99.9 % confidence that what runs correctly
+        here runs correctly on the unit.
+  actors:
+  - id: ACT-FW-DEVELOPER
+    name: Firmware developer
+    description: Builds host, DSP or panel firmware and runs, traces and debugs it in the simulator.
+  - id: ACT-OWNER
+    name: Project owner
+    description: Decides when firmware may be loaded on a real unit; owns the confidence target.
+  - id: ACT-MAINTAINER
+    name: Simulator maintainer
+    description: Writes and verifies the chip models from the public manuals.
+  - id: ACT-GDB-CLIENT
+    name: GDB client
+    description: A debugger connected to one core's GDB remote stub.
+  referencedElements:
+  - id: REF-SHARC-PGR
+    kind: standard
+    name: SHARC Processor Programming Reference rev 2.4
+    publisher: Analog Devices
+  - id: REF-ADSP2146X-HWR
+    kind: standard
+    name: ADSP-214xx SHARC Hardware Reference rev 1.1, ADSP-21467/21469 data sheet, loader manual
+    publisher: Analog Devices
+  - id: REF-GDB-RSP
+    kind: standard
+    name: GDB Remote Serial Protocol
+    publisher: GNU Project
+  interfaces:
+  - id: IF-SIGNALS
+    name: Inter-chip signals
+    protocol: Rust API (sim-core signal types and peer traits)
+    owner: FU-SIM-CORE
+  - id: IF-CPU-PORT
+    name: CPU port of a peripheral crate
+    protocol: Rust traits defined per peripheral crate (memory access for DMA, interrupt lines, events)
+    owner: FU-ADSP2146X
+  - id: IF-TRACE
+    name: Trace stream
+    protocol: Text and binary trace records with simulated time
+    owner: FU-SIM-CORE
+  - id: IF-GDB-RSP
+    name: GDB remote stub
+    protocol: GDB Remote Serial Protocol over TCP, one port per core
+    owner: FU-GDB
+  - id: IF-SIM-KERNEL
+    name: Simulation kernel
+    protocol: 'Rust API of sim-core: picosecond time, clocks, the event scheduler and the unmodelled-behaviour policy'
+    owner: FU-SIM-CORE
+  - id: IF-SHARC-CORE
+    name: SHARC core
+    protocol: 'Rust API of sharc: decoder, disassembler, core state, step and run, and the memory bus trait the board implements'
+    owner: FU-SHARC
+  - id: IF-ADSP2146X-PERIPH
+    name: ADSP-2146x peripherals
+    protocol: 'Rust API of adsp2146x: IOP register access, DMA, interrupts and serial ports of one DSP'
+    owner: FU-ADSP2146X
+  - id: IF-TOOLS-CLI
+    name: SHARC tools command line
+    protocol: sharc-dbg, sharc-dis and sharc-runlog-diff command lines
+    owner: FU-TOOLS
+  - id: IF-SHARC-ARCH
+    name: SHARC architecture
+    protocol: Instruction set, register file, DAGs, sequencer and interrupts as the SHARC Programming Reference defines
+      them
+    owner: REF-SHARC-PGR
+  - id: IF-ADSP2146X-HW
+    name: ADSP-2146x hardware
+    protocol: Peripheral registers, DMA and the boot stream format of the hardware reference and loader manual
+    owner: REF-ADSP2146X-HWR
+  - id: IF-GDB-RSP-PACKETS
+    name: GDB remote serial protocol packets
+    protocol: Packet framing, commands and replies of the GDB Remote Serial Protocol
+    owner: REF-GDB-RSP
+  dataObjects:
+  - id: DO-FIRMWARE
+    name: User firmware images
+    termRef: TERM-FIRMWARE
+  - id: DO-TRACE
+    name: Trace records
+    termRef: TERM-TRACE
+  - id: DO-AUDIO-FRAME
+    name: Audio frame signal
+    termRef: TERM-AUDIO-FRAME
+  - id: DO-SIGNAL
+    name: Inter-chip signal
+    termRef: TERM-SIGNAL
+  - id: DO-BUS-ACCESS
+    name: Bus access
+    termRef: TERM-BUS-ACCESS
+  - id: DO-CORE-STATE
+    name: Core state
+    termRef: TERM-CORE-STATE
+  - id: DO-UNIMPL-REPORT
+    name: Unmodelled-behaviour report
+    termRef: TERM-UNIMPL
+  - id: DO-SNAPSHOT
+    name: Board snapshot
+    termRef: TERM-SNAPSHOT
+  deploymentTargets:
+  - id: DEP-DEV-PC
+    name: Developer PC (Linux, Rust stable)
+    environment: development
+  composition:
+    subsystems:
+    - id: SUB-SHARC-TOOLCHAIN
+      name: open-sharc-toolchain
+      dependency: tc
+      publication: public
+      description: The SHARC toolchain whose sharc-isa crate the simulator's SHARC core and tools use.

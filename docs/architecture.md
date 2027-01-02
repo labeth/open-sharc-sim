@@ -25,3 +25,7 @@
 The instruction set as data (`sharc-isa`) and the ELF object format (`sharc-obj`) come from
 `open-sharc-toolchain` by path dependency; its assembler, linker and compiler build the test
 programs (dev-dependencies). The toolchain in turn uses this simulator to run what it builds.
+
+The engineering model is in `model/`: requirements, units, state machines and decisions. Code names the requirement
+it realizes with `TRLC-LINKS`. open-helix-sim builds on these crates and its model on this one; a requirement that
+both realize has the same identifier and text in both.

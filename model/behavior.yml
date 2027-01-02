@@ -1,0 +1,708 @@
+schemaVersion: 3
+behavior:
+  events:
+  - id: EVT-SHC-READ-MISS
+    name: Cache read miss
+    description: A read (data or instruction fetch) outside L1 misses the cache and the line is allocated to this slot.
+    requirements:
+    - REQ-SIM-100
+    - REQ-SIM-102
+  - id: EVT-SHC-WRITE-MISS
+    name: Cache write miss
+    description: A data write outside L1 misses the cache and the line is allocated to this slot (write-allocate).
+    requirements:
+    - REQ-SIM-100
+  - id: EVT-SHC-WRITE
+    name: Cache write hit
+    description: A data write hits the line in this slot.
+    requirements:
+    - REQ-SIM-100
+  - id: EVT-SHC-EVICT
+    name: Cache line replaced
+    description: A miss in the set selects this slot's valid line for replacement (LRU, way locks honoured).
+    requirements:
+    - REQ-SIM-100
+  - id: EVT-SHC-LOCK
+    name: Way lock set
+    description: SHL1C_CFG sets the lock bit of this slot's way.
+    requirements:
+    - REQ-SIM-100
+    - REQ-SIM-101
+  - id: EVT-SHC-UNLOCK
+    name: Way lock cleared
+    description: SHL1C_CFG clears the lock bit of this slot's way.
+    requirements:
+    - REQ-SIM-100
+    - REQ-SIM-101
+  - id: EVT-SHC-INVALIDATE
+    name: Cache invalidation
+    description: SHL1C_CFG sets the cache's invalidate bit without its write-back bit.
+    requirements:
+    - REQ-SIM-101
+  - id: EVT-SHC-WBI
+    name: Cache write-back invalidation
+    description: SHL1C_CFG sets the cache's invalidate and write-back bits.
+    requirements:
+    - REQ-SIM-101
+  - id: EVT-SEC-SOURCE
+    name: SEC source asserted
+    description: A system event source (peripheral input with SEN, or SEC_RAISE) asserts; sec.rs Sec::assert_source.
+    requirements:
+    - REQ-SIM-105
+  - id: EVT-SEC-ACK
+    name: SEC interrupt acknowledged
+    description: The core writes SHDBG_SECI_ID or SEC_CSID0.
+    requirements:
+    - REQ-SIM-105
+  - id: EVT-SEC-END
+    name: SEC interrupt ended
+    description: The core writes an active source's SID to SEC_END.
+    requirements:
+    - REQ-SIM-105
+  - id: EVT-DMC-ACCESS-IDLE
+    name: DDR3 access to an idle bank
+    description: An external-memory access of a SHARC+ core reaches a bank of DMC0 with no open row.
+    requirements:
+    - REQ-SIM-104
+  - id: EVT-DMC-ROW-HIT
+    name: DDR3 access to the open row
+    description: An access reaches its bank's open row.
+    requirements:
+    - REQ-SIM-104
+  - id: EVT-DMC-ROW-MISS
+    name: DDR3 access to another row
+    description: An access reaches a bank whose open row is another one.
+    requirements:
+    - REQ-SIM-104
+  - id: EVT-DMC-REFRESH
+    name: New refresh interval
+    description: An access falls into a later tREF interval than the last one seen (the auto-refresh closed every row).
+    requirements:
+    - REQ-SIM-104
+  - id: EVT-DMC-INIT
+    name: DMC initialisation command
+    description: A write of DMC_CTL with INIT restarts the refresh clock and closes every row.
+    requirements:
+    - REQ-SIM-104
+  flows:
+  - id: FLOW-CHIP-STEP
+    title: Step a SHARC chip
+    kind: control
+    direction: internal
+    frequency: realtime
+    description: A board or a stand-alone harness steps the core; a load or store of a peripheral register reaches the peripherals,
+      whose DMA reaches the memory of the core.
+    steps:
+    - id: C1
+      ref: FU-SHARC
+      kind: integration_call
+      sourceRef: FU-SHARC
+      destinationRef: FU-SIM-CORE
+      interfaceRef: IF-SIM-KERNEL
+      action: Convert the cycles of the core to picosecond time and take the events that are due from the scheduler
+      dataRefs:
+      - DO-SIGNAL
+      next:
+      - C2
+    - id: C2
+      ref: FU-SHARC
+      kind: system_action
+      interfaceRef: IF-SHARC-ARCH
+      action: Execute the next SHARC instruction as the Programming Reference defines it
+      dataIn:
+      - DO-FIRMWARE
+      next:
+      - C3
+    - id: C3
+      ref: FU-SHARC
+      kind: integration_call
+      sourceRef: FU-SHARC
+      destinationRef: FU-ADSP2146X
+      interfaceRef: IF-ADSP2146X-PERIPH
+      action: Hand a load or store of an IOP register to the peripherals through the board
+      dataRefs:
+      - DO-BUS-ACCESS
+      next:
+      - C4
+    - id: C4
+      ref: FU-ADSP2146X
+      kind: system_action
+      interfaceRef: IF-ADSP2146X-HW
+      action: Apply the IOP register semantics, DMA and serial port timing that the hardware reference defines
+      dataRefs:
+      - DO-BUS-ACCESS
+      next:
+      - C5
+      - C6
+    - id: C5
+      ref: FU-ADSP2146X
+      kind: integration_call
+      sourceRef: FU-ADSP2146X
+      destinationRef: FU-SHARC
+      interfaceRef: IF-CPU-PORT
+      action: A DMA of a peripheral reads or writes the memory of the core and raises its interrupt lines; the DMA of a
+        boot stream loads the kernel
+      dataRefs:
+      - DO-BUS-ACCESS
+      next:
+      - C7
+    - id: C6
+      ref: FU-ADSP2146X
+      kind: integration_call
+      sourceRef: FU-ADSP2146X
+      destinationRef: FU-SIM-CORE
+      interfaceRef: IF-SIGNALS
+      action: Hand each word or audio frame to the board as a timestamped signal
+      dataRefs:
+      - DO-SIGNAL
+      - DO-AUDIO-FRAME
+      next:
+      - C7
+    - id: C7
+      ref: FU-SHARC
+      kind: integration_call
+      sourceRef: FU-SHARC
+      destinationRef: FU-SIM-CORE
+      interfaceRef: IF-TRACE
+      action: Record the executed instruction when tracing is on
+      dataOut:
+      - DO-TRACE
+    entry:
+    - C1
+  - id: FLOW-SHARC-TOOLS
+    title: Assemble and disassemble SHARC code
+    kind: control
+    direction: internal
+    frequency: on-demand
+    description: A maintainer disassembles images and runs or debugs programs with the SHARC tools.
+    steps:
+    - id: T1
+      ref: ACT-MAINTAINER
+      kind: user_action
+      sourceRef: ACT-MAINTAINER
+      destinationRef: FU-TOOLS
+      interfaceRef: IF-TOOLS-CLI
+      action: Run sharc-dis or sharc-dbg on an image
+      dataRefs:
+      - DO-FIRMWARE
+      next:
+      - T2
+    - id: T2
+      ref: FU-TOOLS
+      kind: integration_call
+      sourceRef: FU-TOOLS
+      destinationRef: FU-SHARC
+      interfaceRef: IF-SHARC-CORE
+      action: Decode each instruction word with the core's decoder and disassembler
+      dataRefs:
+      - DO-FIRMWARE
+    entry:
+    - T1
+  - id: FLOW-DEBUG-CORE
+    title: Debug a core with GDB
+    kind: control
+    direction: inbound
+    frequency: on-demand
+    description: A GDB client attaches to the stub of a core, stops it, reads and writes its state and continues.
+    steps:
+    - id: G1
+      ref: ACT-GDB-CLIENT
+      kind: user_action
+      sourceRef: ACT-GDB-CLIENT
+      destinationRef: FU-GDB
+      interfaceRef: IF-GDB-RSP
+      action: Attach, set breakpoints, read registers and memory, step and continue
+      dataRefs:
+      - DO-CORE-STATE
+      next:
+      - G2
+    - id: G2
+      ref: FU-GDB
+      kind: system_action
+      interfaceRef: IF-GDB-RSP-PACKETS
+      action: Decode each packet and encode each reply as the protocol defines them
+      dataRefs:
+      - DO-CORE-STATE
+      next:
+      - G3
+    - id: G3
+      ref: FU-GDB
+      kind: integration_call
+      sourceRef: FU-GDB
+      destinationRef: FU-SHARC
+      interfaceRef: IF-SHARC-CORE
+      action: Read and write the state of the core and run it to the next stop
+      dataRefs:
+      - DO-CORE-STATE
+    entry:
+    - G1
+  relationships:
+  - type: contains
+    from: FG-SIM-FOUNDATION
+    to: FU-SIM-CORE
+  - type: contains
+    from: FG-SIM-CORES
+    to: FU-SHARC
+  - type: contains
+    from: FG-SIM-CHIPS
+    to: FU-ADSP2146X
+  - type: contains
+    from: FG-SIM-TOOLS
+    to: FU-TOOLS
+  - type: depends_on
+    from: FU-SHARC
+    to: IF-SIM-KERNEL
+  - type: depends_on
+    from: FU-ADSP2146X
+    to: IF-SIM-KERNEL
+  - type: depends_on
+    from: FU-TOOLS
+    to: IF-SHARC-CORE
+  - type: depends_on
+    from: FU-SHARC
+    to: IF-SHARC-ARCH
+  - type: depends_on
+    from: FU-ADSP2146X
+    to: IF-ADSP2146X-HW
+  - type: depends_on
+    from: FU-GDB
+    to: IF-GDB-RSP-PACKETS
+  - type: depends_on
+    from: FU-TOOLS
+    to: IF-SHARC-ARCH
+  - type: implements
+    from: FU-SIM-CORE
+    to: IF-SIGNALS
+  - type: implements
+    from: FU-SIM-CORE
+    to: IF-TRACE
+  - type: implements
+    from: FU-GDB
+    to: IF-GDB-RSP
+  - type: depends_on
+    from: FU-ADSP2146X
+    to: IF-SIGNALS
+  - type: streams
+    from: FU-ADSP2146X
+    to: DO-AUDIO-FRAME
+  - type: publishes
+    from: FU-SIM-CORE
+    to: DO-TRACE
+  - type: interacts_with
+    from: ACT-GDB-CLIENT
+    to: IF-GDB-RSP
+  - type: interacts_with
+    from: ACT-MAINTAINER
+    to: IF-TOOLS-CLI
+  - type: deployed_to
+    from: FU-SIM-CORE
+    to: DEP-DEV-PC
+  - type: deployed_to
+    from: FU-SHARC
+    to: DEP-DEV-PC
+  - type: deployed_to
+    from: FU-ADSP2146X
+    to: DEP-DEV-PC
+  - type: deployed_to
+    from: FU-GDB
+    to: DEP-DEV-PC
+  - type: deployed_to
+    from: FU-TOOLS
+    to: DEP-DEV-PC
+  - type: satisfies
+    from: FU-SHARC
+    to: CTRL-VER-MANUAL-TESTS
+  - type: satisfies
+    from: FU-SHARC
+    to: CTRL-VER-DIFFERENTIAL
+  - type: satisfies
+    from: FU-SHARC
+    to: CTRL-VER-OWN-FIRMWARE
+  - type: satisfies
+    from: FU-ADSP2146X
+    to: CTRL-VER-MANUAL-TESTS
+  - type: satisfies
+    from: FU-ADSP2146X
+    to: CTRL-VER-OWN-FIRMWARE
+  - type: satisfies
+    from: FU-SIM-CORE
+    to: CTRL-VER-MANUAL-TESTS
+  - type: satisfies
+    from: FU-SIM-CORE
+    to: CTRL-PROVENANCE-SCAN
+  - type: satisfies
+    from: FU-GDB
+    to: CTRL-VER-MANUAL-TESTS
+  - type: satisfies
+    from: FU-TOOLS
+    to: CTRL-VER-MANUAL-TESTS
+  - type: depends_on
+    from: FU-SHARC
+    to: tc::IF-TC-ISA-API
+    description: decode tables and syntax shared with the toolchain (ADR-SIM-SHARED-SHARC-ISA)
+  - type: depends_on
+    from: FU-TOOLS
+    to: tc::IF-TC-ISA-API
+  - type: contains
+    from: FG-SIM-TOOLS
+    to: FU-SIM-POLICY
+  - type: deployed_to
+    from: FU-SIM-POLICY
+    to: DEP-DEV-PC
+  - type: contains
+    from: FG-SIM-CORES
+    to: FU-GDB
+  - type: depends_on
+    from: FU-GDB
+    to: IF-SHARC-CORE
+  - type: implements
+    from: FU-ADSP2146X
+    to: IF-CPU-PORT
+  machines:
+  - id: SM-SIM-SHARC-CACHE-LINE
+    name: SHARC+ cache line slot
+    description: One line slot (set and way) of a SHARC+ L1 cache (sharc plus/cache.rs Cache, LineState; the I-cache uses
+      invalid and clean only). locked is "the slot's way is locked in SHL1C_CFG"; dropped_locked is "a replacement removed
+      a valid line of a locked way"; lost is "a write-back invalidation dropped a dirty line without writing it back". A
+      replacement in the model is an eviction followed by a fill.
+    owner: FU-SHARC
+    initial: STATE-SHC-INVALID
+    variables:
+    - name: locked
+      type: Boolean
+      initial: false
+    - name: dropped_locked
+      type: Boolean
+      initial: false
+    - name: lost
+      type: Boolean
+      initial: false
+    states:
+    - id: STATE-SHC-INVALID
+      name: Invalid
+      requirements:
+      - REQ-SIM-100
+    - id: STATE-SHC-CLEAN
+      name: Valid and clean
+      requirements:
+      - REQ-SIM-100
+      - REQ-SIM-102
+    - id: STATE-SHC-DIRTY
+      name: Valid and dirty
+      description: Written since the fill (data caches only).
+      requirements:
+      - REQ-SIM-100
+    transitions:
+    - id: TR-SHC-FILL
+      from: STATE-SHC-INVALID
+      to: STATE-SHC-CLEAN
+      'on': EVT-SHC-READ-MISS
+      requirements:
+      - REQ-SIM-100
+      - REQ-SIM-102
+    - id: TR-SHC-FILL-WRITE
+      from: STATE-SHC-INVALID
+      to: STATE-SHC-DIRTY
+      'on': EVT-SHC-WRITE-MISS
+      requirements:
+      - REQ-SIM-100
+    - id: TR-SHC-WRITE-HIT
+      from: STATE-SHC-CLEAN
+      to: STATE-SHC-DIRTY
+      'on': EVT-SHC-WRITE
+      requirements:
+      - REQ-SIM-100
+    - id: TR-SHC-WRITE-DIRTY
+      from: STATE-SHC-DIRTY
+      to: STATE-SHC-DIRTY
+      'on': EVT-SHC-WRITE
+      requirements:
+      - REQ-SIM-100
+    - id: TR-SHC-EVICT-CLEAN
+      from: STATE-SHC-CLEAN
+      to: STATE-SHC-INVALID
+      'on': EVT-SHC-EVICT
+      guard: not locked
+      description: A clean victim is discarded.
+      effect: dropped_locked := locked
+      requirements:
+      - REQ-SIM-100
+    - id: TR-SHC-EVICT-DIRTY
+      from: STATE-SHC-DIRTY
+      to: STATE-SHC-INVALID
+      'on': EVT-SHC-EVICT
+      guard: not locked
+      description: A dirty victim is written back first.
+      effect: dropped_locked := locked
+      requirements:
+      - REQ-SIM-100
+    - id: TR-SHC-LOCK-INVALID
+      from: STATE-SHC-INVALID
+      to: STATE-SHC-INVALID
+      'on': EVT-SHC-LOCK
+      effect: locked := true
+      requirements:
+      - REQ-SIM-100
+    - id: TR-SHC-LOCK-CLEAN
+      from: STATE-SHC-CLEAN
+      to: STATE-SHC-CLEAN
+      'on': EVT-SHC-LOCK
+      effect: locked := true
+      requirements:
+      - REQ-SIM-100
+    - id: TR-SHC-LOCK-DIRTY
+      from: STATE-SHC-DIRTY
+      to: STATE-SHC-DIRTY
+      'on': EVT-SHC-LOCK
+      effect: locked := true
+      requirements:
+      - REQ-SIM-100
+    - id: TR-SHC-UNLOCK-INVALID
+      from: STATE-SHC-INVALID
+      to: STATE-SHC-INVALID
+      'on': EVT-SHC-UNLOCK
+      effect: locked := false
+      requirements:
+      - REQ-SIM-100
+    - id: TR-SHC-UNLOCK-CLEAN
+      from: STATE-SHC-CLEAN
+      to: STATE-SHC-CLEAN
+      'on': EVT-SHC-UNLOCK
+      effect: locked := false
+      requirements:
+      - REQ-SIM-100
+    - id: TR-SHC-UNLOCK-DIRTY
+      from: STATE-SHC-DIRTY
+      to: STATE-SHC-DIRTY
+      'on': EVT-SHC-UNLOCK
+      effect: locked := false
+      requirements:
+      - REQ-SIM-100
+    - id: TR-SHC-INVALIDATE
+      from: STATE-SHC-CLEAN
+      to: STATE-SHC-INVALID
+      'on': EVT-SHC-INVALIDATE
+      description: Invalidation ignores locks (PRM 8-12 "Locking is not honored").
+      requirements:
+      - REQ-SIM-101
+    - id: TR-SHC-INVALIDATE-DIRTY
+      from: STATE-SHC-DIRTY
+      to: STATE-SHC-INVALID
+      'on': EVT-SHC-INVALIDATE
+      description: A plain invalidation discards a dirty line (PRM 8-11).
+      requirements:
+      - REQ-SIM-101
+    - id: TR-SHC-WBI-CLEAN
+      from: STATE-SHC-CLEAN
+      to: STATE-SHC-INVALID
+      'on': EVT-SHC-WBI
+      requirements:
+      - REQ-SIM-101
+    - id: TR-SHC-WBI-DIRTY
+      from: STATE-SHC-DIRTY
+      to: STATE-SHC-INVALID
+      'on': EVT-SHC-WBI
+      description: The dirty line is written back, then invalidated.
+      effect: lost := false
+      requirements:
+      - REQ-SIM-101
+    invariants:
+    - id: INV-SHC-LOCKED-KEPT
+      requirements:
+      - REQ-SIM-100
+      expr: not dropped_locked
+      description: A replacement never removes a valid line of a locked way.
+    - id: INV-SHC-WBI-KEEPS-DATA
+      requirements:
+      - REQ-SIM-101
+      expr: not lost
+      description: A write-back invalidation writes every dirty line back before dropping it.
+  - id: SM-SIM-SHARC-SEC
+    name: SHARC+ SEC core interface
+    description: 'The core interface 0 of the system event controller (sharc plus/sec.rs Sec, exec_sys.rs plus_sec_input).
+      request is "SECI is asserted with SEC_CSID", active is "an acknowledged source has not been ended", queued is "an
+      eligible source is pending behind the request or the active ones". Priorities are abstracted: a source that arrives
+      while nothing is active is forwarded, one that arrives while a source is active is forwarded (higher priority) or
+      waits, one that arrives while requesting waits.'
+    owner: FU-SHARC
+    initial: STATE-SEC-IDLE
+    variables:
+    - name: request
+      type: Boolean
+      initial: false
+    - name: active
+      type: Boolean
+      initial: false
+    - name: queued
+      type: Boolean
+      initial: false
+    states:
+    - id: STATE-SEC-IDLE
+      name: Nothing forwarded
+      requirements:
+      - REQ-SIM-105
+    - id: STATE-SEC-REQUESTING
+      name: SECI asserted, not yet acknowledged
+      requirements:
+      - REQ-SIM-105
+    transitions:
+    - id: TR-SEC-FORWARD
+      from: STATE-SEC-IDLE
+      to: STATE-SEC-REQUESTING
+      'on': EVT-SEC-SOURCE
+      description: The source beats every active one and is forwarded (SEC_CSID, SECI).
+      effect: request := true
+      requirements:
+      - REQ-SIM-105
+    - id: TR-SEC-WAIT
+      from: STATE-SEC-IDLE
+      to: STATE-SEC-IDLE
+      'on': EVT-SEC-SOURCE
+      guard: active
+      description: A source of a priority not above the active one waits for its end.
+      effect: queued := true
+      requirements:
+      - REQ-SIM-105
+    - id: TR-SEC-QUEUE
+      from: STATE-SEC-REQUESTING
+      to: STATE-SEC-REQUESTING
+      'on': EVT-SEC-SOURCE
+      description: A source asserted while a request waits stays pending.
+      effect: queued := true
+      requirements:
+      - REQ-SIM-105
+    - id: TR-SEC-ACK
+      from: STATE-SEC-REQUESTING
+      to: STATE-SEC-IDLE
+      'on': EVT-SEC-ACK
+      guard: not queued
+      description: The forwarded source becomes active; SECI is deasserted.
+      effect: request := false; active := true
+      requirements:
+      - REQ-SIM-105
+    - id: TR-SEC-ACK-NEXT
+      from: STATE-SEC-REQUESTING
+      to: STATE-SEC-REQUESTING
+      'on': EVT-SEC-ACK
+      guard: queued
+      description: The forwarded source becomes active and a queued source of a higher priority is forwarded (HWR 6-18 nesting).
+      effect: active := true; queued := false
+      requirements:
+      - REQ-SIM-105
+    - id: TR-SEC-END
+      from: STATE-SEC-IDLE
+      to: STATE-SEC-IDLE
+      'on': EVT-SEC-END
+      guard: not queued
+      effect: active := false
+      requirements:
+      - REQ-SIM-105
+    - id: TR-SEC-END-FORWARD
+      from: STATE-SEC-IDLE
+      to: STATE-SEC-REQUESTING
+      'on': EVT-SEC-END
+      guard: queued
+      description: The end lets a waiting source be forwarded.
+      effect: request := true; queued := false
+      requirements:
+      - REQ-SIM-105
+    - id: TR-SEC-END-REQUESTING
+      from: STATE-SEC-REQUESTING
+      to: STATE-SEC-REQUESTING
+      'on': EVT-SEC-END
+      description: An active source ends while another is requested.
+      requirements:
+      - REQ-SIM-105
+    invariants:
+    - id: INV-SEC-REQUEST-STATE
+      requirements:
+      - REQ-SIM-105
+      expr: request == in_state(STATE-SEC-REQUESTING)
+      description: SECI is asserted exactly while a forwarded source waits for its acknowledge.
+    - id: INV-SEC-QUEUE-BEHIND
+      requirements:
+      - REQ-SIM-105
+      expr: queued implies (request or active)
+      description: A source waits only behind a request or an active source.
+  - id: SM-SIM-DMC-BANK
+    name: SHARC+ DDR3 bank row state
+    description: 'One internal bank of DMC0 (sharc plus/dmc.rs Dmc: open, activate, refresh_wait, command). act is the activation
+      the last access paid: 0 none (open row), 1 tRCD (idle bank), 2 tRP + tRCD (row miss); accessed is "an access happened
+      since the last refresh interval or INIT".'
+    owner: FU-SHARC
+    initial: STATE-DMC-IDLE
+    variables:
+    - name: act
+      type: Integer
+      initial: 0
+    - name: accessed
+      type: Boolean
+      initial: false
+    states:
+    - id: STATE-DMC-IDLE
+      name: No open row
+      description: After reset, INIT or the auto-refresh of a new tREF interval.
+      requirements:
+      - REQ-SIM-104
+    - id: STATE-DMC-OPEN
+      name: Row open
+      description: The row of the last access stays open.
+      requirements:
+      - REQ-SIM-104
+    transitions:
+    - id: TR-DMC-ACTIVATE
+      from: STATE-DMC-IDLE
+      to: STATE-DMC-OPEN
+      'on': EVT-DMC-ACCESS-IDLE
+      effect: act := 1; accessed := true
+      description: An idle bank pays tRCD.
+      requirements:
+      - REQ-SIM-104
+    - id: TR-DMC-ROW-HIT
+      from: STATE-DMC-OPEN
+      to: STATE-DMC-OPEN
+      'on': EVT-DMC-ROW-HIT
+      effect: act := 0; accessed := true
+      description: The open row needs no activation.
+      requirements:
+      - REQ-SIM-104
+    - id: TR-DMC-ROW-MISS
+      from: STATE-DMC-OPEN
+      to: STATE-DMC-OPEN
+      'on': EVT-DMC-ROW-MISS
+      effect: act := 2; accessed := true
+      description: Another row pays precharge and activation; it is open afterwards.
+      requirements:
+      - REQ-SIM-104
+    - id: TR-DMC-REFRESH
+      from: STATE-DMC-OPEN
+      to: STATE-DMC-IDLE
+      'on': EVT-DMC-REFRESH
+      effect: accessed := false
+      description: The auto-refresh closed the row.
+      requirements:
+      - REQ-SIM-104
+    - id: TR-DMC-INIT
+      from: STATE-DMC-OPEN
+      to: STATE-DMC-IDLE
+      'on': EVT-DMC-INIT
+      effect: accessed := false
+      description: INIT closes every row.
+      requirements:
+      - REQ-SIM-104
+    invariants:
+    - id: INV-DMC-ACCESS-LEAVES-ROW-OPEN
+      requirements:
+      - REQ-SIM-104
+      expr: accessed implies in_state(STATE-DMC-OPEN)
+      description: After an access its row is open until a refresh interval or INIT.
+    - id: INV-DMC-IDLE-PAYS-TRCD
+      requirements:
+      - REQ-SIM-104
+      expr: (in_state(STATE-DMC-OPEN) and act == 1) implies accessed
+      description: An activation of an idle bank is the access that opened the row.
+    - id: INV-DMC-ACT-KINDS
+      requirements:
+      - REQ-SIM-104
+      expr: act >= 0 and act <= 2
+      description: An access pays no activation, tRCD, or tRP plus tRCD.

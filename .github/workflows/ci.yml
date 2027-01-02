@@ -19,7 +19,8 @@ env:
   CARGO_TERM_COLOR: always
   RUST_VERSION: '1.94.0'          # bump together with the toolchain's
   NIGHTLY: nightly-2026-11-26     # Miri only (docs/static-analysis.md)
-  KANI_VERSION: '0.68.0'          # kani-verifier
+  KANI_VERSION: '0.68.0'          # kani-verifier; engkani record reads this version's output
+  EMG_COMMIT: 00d3f0ed0e1ac890475ecf0a38b512ed662c35fb   # engineering-model-go v0.22.0
 jobs:
   rust:
     runs-on: ubuntu-latest
@@ -164,7 +165,8 @@ jobs:
   kani:
     # weekly and manual only (heavy: CBMC per harness)
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    # Kani proofs (scripts/kani.sh): runs every harness; any failed harness fails the job.
+    # Kani proofs (scripts/kani.sh): runs every harness; a failed harness, or a run that
+    # differs from the committed record model/generated/kani/results.json, fails the job.
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -181,13 +183,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_VERSION }}
-      - name: Install Kani
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16   # v6
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - name: Install Kani and engkani
         run: |
           cargo install --locked "kani-verifier@$KANI_VERSION"
           cargo kani setup
+          go install "github.com/labeth/engineering-model-go/cmd/engkani@$EMG_COMMIT"
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
       - name: kani
         working-directory: open-sharc-sim
-        run: scripts/kani.sh
+        run: scripts/kani.sh --check
 
   deny:
     runs-on: ubuntu-latest
@@ -218,3 +226,85 @@ jobs:
             d=$(dirname "$l"); echo "== $d"
             cargo deny --manifest-path "$d/Cargo.toml" --config "$PWD/deny.toml" check licenses
           done
+
+  # The engineering model (model/): the gate engdoc, the behavior machines, the code health and the rendered documents.
+  model:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09   # v5
+        with:
+          path: open-sharc-sim
+          persist-credentials: false
+          fetch-depth: 0   # enghealth check compares with the base revision
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09   # v5
+        with:
+          repository: labeth/open-sharc-toolchain
+          ref: fa9f9a79205797201d1329e492f877865f2f2b30
+          path: open-sharc-toolchain
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16   # v6
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - name: Install engineering-model CLIs
+        run: |
+          for c in engdoc engview engtrace enghealth engquint; do
+            go install "github.com/labeth/engineering-model-go/cmd/$c@$EMG_COMMIT"
+          done
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          python3 -c 'import yaml' || python3 -m pip install --user --break-system-packages pyyaml
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961   # v5
+        # Apalache (quint verify) needs Java 21; verify mode runs weekly and on manual dispatch only
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Quint toolchain (the engine's pinned Quint 0.33.1 and Apalache 0.62.4)
+        run: |
+          emg=$(mktemp -d "$RUNNER_TEMP/emg.XXXXXX")   # fresh: a folder of an earlier run is never in the way
+          git clone -q https://github.com/labeth/engineering-model-go "$emg"
+          git -C "$emg" checkout -q "$EMG_COMMIT"
+          "$emg/scripts/install-quint-toolchain.sh"
+          echo "ENGMOD_QUINT=$emg/.engmod/tooling/quint/node_modules/.bin/quint" >> "$GITHUB_ENV"
+          echo "QUINT_HOME=$emg/.engmod/tooling/quint-home" >> "$GITHUB_ENV"
+      - name: Model workspace (this model and the toolchain's)
+        run: |
+          {
+            echo 'schemaVersion: 3'
+            echo 'replacements:'
+            for r in open-sharc-sim open-sharc-toolchain; do
+              echo "- module: github.com/labeth/$r/model@v0"
+              echo "  path: ./$r/model"
+            done
+          } > engmod.work.yml
+      - name: Quint check of the behavior machines (scripts/quint.sh)
+        # the committed modules model/generated/quint must match the machines (drift fails) and every
+        # invariant must hold: run mode (quint run, bounded simulation) on each push, run and verify
+        # (Apalache, bounded model checking) weekly and on manual dispatch; the evidence
+        # model/test-results/quint-formal.json feeds the trace of the next step
+        working-directory: open-sharc-sim
+        env:
+          QUINT_MODE: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'both' || 'run' }}
+          QUINT_CHECK_ARGS: --timeout 90m   # engquint's default overall limit is 30m
+        run: scripts/quint.sh check "$QUINT_MODE"
+      - name: Validate the model and render the documentation
+        working-directory: open-sharc-sim
+        run: ./model/generate.sh
+      - name: Code health at tier product (baseline model/health-baseline.json)
+        working-directory: open-sharc-sim
+        run: |
+          enghealth baseline write --model model/engmod.yml --check
+          enghealth scan --model model/engmod.yml --tier product --fail-on-error --format sarif --out "$RUNNER_TEMP/health.sarif"
+      - name: Code health of the changed files against the base revision
+        working-directory: open-sharc-sim
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ -z "$BASE" ] || [ "$BASE" = 0000000000000000000000000000000000000000 ]; then BASE=HEAD~1; fi
+          enghealth check --model model/engmod.yml --tier product --base "$BASE" --head HEAD
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4   # v5
+        with:
+          name: model-docs
+          path: open-sharc-sim/model/generated/
+          if-no-files-found: error

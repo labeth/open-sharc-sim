@@ -1,0 +1,153 @@
+schemaVersion: 3
+catalog:
+  systems:
+  - id: SYS-SIMULATOR
+    name: simulator
+    definition: 'open-sharc-sim: deterministic simulators of SHARC chips (the cores of the ADSP-21371, ADSP-21469, ADSP-21489
+      and ADSP-2156x and the peripherals of the ADSP-2146x), with the time base, signals and tools that boards built from
+      them share.'
+    aliases:
+    - the simulator
+    - open-helix-sim
+  dataTerms:
+  - id: TERM-PS
+    name: simulated time
+    aliases:
+    - global time
+    - picosecond time
+    definition: Global simulation time in picoseconds (u64, about 213 days of range); every chip clock converts cycles to
+      and from it exactly.
+  - id: TERM-QUANTUM
+    name: quantum
+    aliases:
+    - co-simulation quantum
+    definition: The slice of simulated time (default 1 us, shorter near a pending cross-chip event) that the board advances
+      each chip by, in a fixed order.
+  - id: TERM-SIGNAL
+    name: inter-chip signal
+    aliases:
+    - signal
+    definition: A timestamped value one chip passes to another through sim-core types (GPIO level, UART character, SPI word,
+      I2C event, I2S/TDM audio frame, USB packet).
+  - id: TERM-AUDIO-FRAME
+    name: audio frame
+    aliases:
+    - frame-level audio signal
+    definition: One I2S or TDM frame (all slots of one frame-sync period) carried as one timestamped signal, instead of
+      individual bit-clock edges.
+  - id: TERM-FIRMWARE
+    name: user firmware
+    aliases:
+    - firmware
+    - user-supplied firmware
+    definition: The images the user supplies to run (an update package they own, or images they built themselves); never
+      part of the repository.
+  - id: TERM-TRACE
+    name: trace record
+    aliases:
+    - trace
+    definition: An observability record with simulated time and origin (executed instruction, peripheral register access,
+      or inter-chip signal).
+  - id: TERM-BUS-ACCESS
+    name: bus access
+    aliases:
+    - register access
+    - memory access
+    definition: One read or write by a core or a DMA engine of a memory or register address, with its width, value and simulated
+      time.
+  - id: TERM-CORE-STATE
+    name: core state
+    definition: The registers, flags, modes and memory of one simulated core as a debugger or a differential oracle reads
+      and writes them.
+  - id: TERM-UNIMPL
+    name: unmodelled behaviour
+    aliases:
+    - unimpl
+    definition: An instruction, register, field or mode that the simulator does not model; it is reported loudly, never
+      guessed.
+  - id: TERM-PROVENANCE
+    name: provenance
+    definition: The rule that the simulator is written only from public manuals and the open-helixlt specifications, and
+      contains nothing taken from vendor firmware.
+  - id: TERM-SNAPSHOT
+    name: snapshot
+    aliases:
+    - checkpoint
+    definition: The whole board state (every chip, device and the scheduler) at one simulated time, saved to a file; a checkpoint
+      is a snapshot written crash-safely during a long run, with the USB/IP session if one runs.
+  events:
+  - id: EVT-SHARC-EXEC
+    name: the simulated SHARC core executes an instruction
+    definition: The simulated SHARC core executes an instruction.
+  - id: EVT-FP-EXEC
+    name: a core executes a floating-point instruction
+    definition: A core executes a floating-point instruction.
+  - id: EVT-REG-ACCESS
+    name: firmware accesses a peripheral register
+    definition: Firmware accesses a peripheral register.
+  - id: EVT-UNMODELLED-USE
+    name: firmware uses unmodelled behaviour
+    definition: Firmware uses unmodelled behaviour.
+  - id: EVT-WORD-TRANSFER
+    name: a peripheral transfers a word on an external interface
+    definition: A peripheral transfers a word on an external interface.
+  - id: EVT-CLOCK-CHANGE
+    name: firmware changes a clock setting
+    definition: Firmware changes a clock setting.
+  - id: EVT-DSP-SPI-BOOT
+    name: the host boots a DSP over SPI
+    definition: The host boots a DSP over SPI.
+  - id: EVT-FIRMWARE-SUPPLIED
+    name: the user supplies firmware images
+    definition: The user supplies firmware images.
+  - id: EVT-SHARC-EXT-FETCH
+    name: a SHARC+ core fetches an instruction from external memory
+    definition: A SHARC+ core fetches an instruction through an ISA or VISA view of external memory (L2 RAM and the DDR3
+      memory behind the DMC).
+  - id: EVT-SHARC-EXT-DATA
+    name: a SHARC+ core accesses data in external memory
+    definition: A SHARC+ core reads or writes data in L2 RAM or in the DDR3 memory behind the DMC, through any of their
+      byte or normal-word views.
+  - id: EVT-SHARC-CACHE-CMD
+    name: a SHARC+ core writes the cache configuration register
+    definition: A SHARC+ core writes SHL1C_CFG (cache enables, sizes, way locks, invalidate and write-back).
+  - id: EVT-SHARC-BYTE-SPECIAL
+    name: a SHARC+ core makes a special byte-space access
+    definition: A SHARC+ core moves a 40-bit word at a byte address, or accesses byte space through I0 or I8 with bit-reverse
+      addressing enabled.
+  - id: EVT-SHARC-ILLEGAL-SPACE
+    name: a SHARC+ core executes an access its manual makes illegal in that address space
+    definition: A SHARC+ core executes a data move, MODIFY or pointer conversion that the SHARC+ Core Programming Reference
+      lists as illegal for the address space of its operand.
+  - id: EVT-SHARC-PM-DATA-ACCESS
+    name: a SHARC+ core makes a PM-bus data access from internal code
+    definition: A SHARC+ core executes an instruction from L1 memory whose data move uses the PM bus (DAG2 or a PM absolute
+      address).
+  - id: EVT-SHARC-FRESH-RESULT-MOVE
+    name: a SHARC+ core moves a fresh two-cycle result out of its processing element
+    definition: A SHARC+ core executes a register transfer whose source a floating-point compute or a multiplier operation
+      wrote in the instruction just before, to a register outside that result's processing element (the other PE's data
+      registers or a non-data register).
+  - id: EVT-SEC-SOURCE-ASSERT
+    name: a system event source asserts its SEC input
+    definition: A peripheral interrupt source, or software through SEC_RAISE, asserts an input of the system event controller.
+  - id: EVT-PIN-LIST-GIVEN
+    name: a run is given a list of allowed pins
+    definition: The CLI starts a run with --driven-pins and a file.
+  - id: EVT-CLOCK-FORM
+    name: the board declares the clock form of a converter
+    definition: The board declares for a clock on DAI pins the edge on which its owner changes its signals, the polarity
+      and length of its frame sync, or for a data pin the bits from the frame sync to the first data bit.
+  features:
+  - id: FEAT-INSN-TRACE
+    name: instruction tracing is enabled for a core
+    definition: Instruction tracing is enabled for a core.
+  - id: FEAT-PERIPH-TRACE
+    name: peripheral tracing is enabled
+    definition: Peripheral tracing is enabled.
+  - id: FEAT-SIGNAL-TRACE
+    name: signal tracing is enabled
+    definition: Signal tracing is enabled.
+  - id: FEAT-UNPUBLISHED-TIMING
+    name: an access time lacks a published figure
+    definition: A memory or register access time the model needs has no figure in the public manuals.

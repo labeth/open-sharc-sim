@@ -1,0 +1,131 @@
+schemaVersion: 3
+module:
+  path: github.com/labeth/open-sharc-sim/model@v0
+  version: v0.1.0
+  modelId: sharc-sim
+  title: open-sharc-sim engineering model
+  introduction: 'Deterministic simulators of SHARC chips written from public manuals: the cores (ADSP-2137x, ADSP-2146x,
+    ADSP-2148x and the SHARC+ ADSP-2156x), the peripherals of the ADSP-2146x, and the time base, signals and tools that
+    boards built from them share. open-helix-sim builds its board from these crates.'
+  kind: system
+documents:
+  catalog:
+  - catalog.yml
+  requirements:
+  - requirements.yml
+  architecture:
+  - architecture.yml
+  behavior:
+  - behavior.yml
+  assurance:
+  - assurance.yml
+  compliance:
+  - compliance.yml
+  views:
+  - views.yml
+  decisions:
+  - decisions.yml
+dependencies:
+- alias: tc
+  path: github.com/labeth/open-sharc-toolchain/model@v0
+  version: v0.1.0
+  publications:
+  - public
+lifecycle:
+  tier: product
+  bundles:
+  - foundation
+  - security
+  tierDecision: ADR-SIM-MODEL-TIER
+requirementLinks: strict
+publications:
+- id: public
+  architecture:
+  - FG-SIM-FOUNDATION
+  - FG-SIM-CORES
+  - FG-SIM-CHIPS
+  - FG-SIM-TOOLS
+  - FU-SIM-CORE
+  - FU-SHARC
+  - FU-ADSP2146X
+  - FU-GDB
+  - FU-TOOLS
+  - CAP-SIM-FIDELITY
+  - CAP-SIM-DETERMINISM
+  - CAP-SIM-USER-FIRMWARE
+  - CAP-SIM-OBSERVABILITY
+  - CAP-SIM-AUDIO
+  - CAP-SIM-USB
+  - CAP-SIM-PROVENANCE
+  - CAP-SIM-CONFIDENCE
+  - ACT-FW-DEVELOPER
+  - ACT-OWNER
+  - ACT-MAINTAINER
+  - ACT-GDB-CLIENT
+  - IF-SIGNALS
+  - IF-CPU-PORT
+  - IF-TRACE
+  - IF-GDB-RSP
+  - DO-FIRMWARE
+  - DO-TRACE
+  - DO-AUDIO-FRAME
+  - DO-SIGNAL
+  - FU-SIM-POLICY
+  - DO-SNAPSHOT
+  - IF-SIM-KERNEL
+  - IF-SHARC-CORE
+  - IF-ADSP2146X-PERIPH
+  - IF-TOOLS-CLI
+  - IF-SHARC-ARCH
+  - IF-ADSP2146X-HW
+  - IF-GDB-RSP-PACKETS
+  requirements:
+  - REQ-SIM-002
+  - REQ-SIM-003
+  - REQ-SIM-007
+  - REQ-SIM-008
+  - REQ-SIM-009
+  - REQ-SIM-010
+  - REQ-SIM-011
+  - REQ-SIM-012
+  - REQ-SIM-015
+  - REQ-SIM-018
+  - REQ-SIM-020
+  - REQ-SIM-021
+  - REQ-SIM-022
+  - REQ-SIM-030
+  - REQ-SIM-032
+  - REQ-SIM-040
+  - REQ-SIM-041
+  - REQ-SIM-042
+  - REQ-SIM-043
+  - REQ-SIM-050
+  - REQ-SIM-060
+  - REQ-SIM-061
+  - REQ-SIM-070
+  - REQ-SIM-071
+  - REQ-SIM-072
+  - REQ-SIM-073
+  - REQ-SIM-100
+  - REQ-SIM-101
+  - REQ-SIM-102
+  - REQ-SIM-103
+  - REQ-SIM-104
+  - REQ-SIM-105
+  - REQ-SIM-106
+  - REQ-SIM-107
+  - REQ-SIM-108
+  - REQ-SIM-109
+  - REQ-SIM-110
+  - REQ-SIM-112
+  - REQ-SIM-090
+inferenceHints:
+  exclude:
+  - target/**
+health:
+  exclude:
+  - target/**
+  baseline:
+    file: health-baseline.json
+    decision: ADR-SIM-HEALTH-DEBT-RELEASE
+  policyDecision: ADR-SIM-HEALTH-DEBT-RELEASE

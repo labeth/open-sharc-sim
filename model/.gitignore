@@ -1,0 +1,9 @@
+engmod.lock.local.yml
+# generated/ is rendered by model/generate.sh, except the Kani run record, which is evidence, and the Quint
+# modules of the behavior machines (scripts/quint.sh generate; engquint check fails on drift)
+generated/*
+!generated/kani/
+!generated/quint/
+generated/quint/results.json
+# the formal evidence of a local scripts/quint.sh check run
+test-results/

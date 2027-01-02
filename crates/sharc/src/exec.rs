@@ -92,6 +92,7 @@ impl Cost {
     }
 }
 
+// ENGMODEL-LINKS: IF-TRACE
 /// One traced event.
 #[derive(Clone, Debug)]
 pub enum TraceEvent {
@@ -2238,7 +2239,7 @@ impl Sharc {
         c.irq_pin_prev[n] = high;
     }
 
-    // ENGMODEL-LINKS: TR-DSP-KERNEL-LOADED, EVT-DSP-SPI-BOOT
+    // ENGMODEL-LINKS: FLOW-CHIP-STEP
     // TRLC-LINKS: REQ-SIM-002
     /// HWR 24-25: valid boot modes set IIVT; the sequencer idles at the reset vector and the
     /// boot peripheral's interrupt is serviced regardless of masks (PGR 4-29). The return

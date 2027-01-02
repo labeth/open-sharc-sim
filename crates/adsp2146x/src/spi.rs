@@ -1417,7 +1417,7 @@ impl Adsp2146x {
         link.boot_idle();
     }
 
-    // ENGMODEL-LINKS: TR-DSP-KERNEL-LOADED, EVT-DSP-SPI-BOOT
+    // ENGMODEL-LINKS: FLOW-CHIP-STEP
     // TRLC-LINKS: REQ-SIM-015
     /// SPI slave boot: tables 24-9, 24-10.
     fn boot_spi_slave(&mut self, link: &mut dyn CoreLink) {

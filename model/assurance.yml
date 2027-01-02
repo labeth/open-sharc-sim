@@ -1,0 +1,184 @@
+schemaVersion: 3
+assurance:
+  controls:
+  - id: CTRL-VER-MANUAL-TESTS
+    name: Manual-derived unit tests
+    category: verification
+    description: Every crate has unit tests derived from its manual (instruction pseudocode, register tables, timing formulas,
+      manual examples), each citing the page; conformance suites for the CPU cores cover flags and edge cases.
+  - id: CTRL-VER-DIFFERENTIAL
+    name: Differential testing
+    category: verification
+    description: The Arm cores are compared with an independent dev-time oracle on random instruction streams; the SHARC
+      core is compared with the toolchain's sir interpreter and with the manual-derived C prototype decoder; differences
+      are triaged against the manual.
+  - id: CTRL-VER-OWN-FIRMWARE
+    name: Own test firmware
+    category: verification
+    description: Test firmware we write for each chip (boot, clocks, interrupts, DMA, each peripheral, inter-chip links)
+      runs in CI on the simulator and, later, on a unit, giving the same results in both.
+  - id: CTRL-PROVENANCE-SCAN
+    name: Provenance scan before push
+    category: provenance
+    description: Before each push the repository is scanned for vendor names, vendor strings, vendor source-file names and
+      vendor code addresses; any hit blocks the push until the owning crate removes it.
+  - id: CTRL-DETERMINISM-CHECK
+    name: Determinism check
+    category: verification
+    description: A CI scenario runs twice and on two machines; trace and output hashes must match.
+  risks:
+  - id: RISK-SIM-UNDOCUMENTED
+    title: Firmware depends on undocumented hardware behaviour
+    statement: Manuals leave behaviour unspecified (reserved bits, ROM side effects, power-up contents); firmware that depends
+      on it can pass here and fail on a unit.
+    status: open
+    likelihood: medium
+    impact: high
+    response: mitigate
+    owner: ACT-MAINTAINER
+    appliesTo:
+    - FU-ADSP2146X
+    relatedControls:
+    - CTRL-VER-MANUAL-TESTS
+    rationale: Reported as unmodelled (REQ-SIM-009); open questions per crate in docs/open-questions.md.
+  - id: RISK-SIM-TIMING
+    title: Timing outside the stated bounds
+    statement: Cycle-approximate timing (no wait states, contention or pipeline stalls) can hide races that appear on a
+      unit.
+    status: open
+    likelihood: medium
+    impact: high
+    response: mitigate
+    owner: ACT-MAINTAINER
+    appliesTo:
+    - FU-SHARC
+    relatedControls:
+    - CTRL-VER-MANUAL-TESTS
+    rationale: Bounds stated per crate (REQ-SIM-010).
+  - id: RISK-SIM-ORACLE-SHARED-BUG
+    title: Oracle and model share a misreading
+    statement: Differential tests miss errors that the oracle or the manual-derived tests share with the model.
+    status: open
+    likelihood: low
+    impact: medium
+    response: mitigate
+    owner: ACT-MAINTAINER
+    appliesTo:
+    - FU-SHARC
+    relatedControls:
+    - CTRL-VER-DIFFERENTIAL
+    - CTRL-VER-OWN-FIRMWARE
+  - id: RISK-SIM-PROVENANCE-LEAK
+    title: Vendor content enters the public repository
+    statement: Knowledge from the private vendor-firmware runs leaks into code, tests or docs as the maker's strings, names,
+      addresses or code.
+    status: open
+    likelihood: medium
+    impact: high
+    response: mitigate
+    owner: ACT-MAINTAINER
+    appliesTo:
+    - FU-SIM-CORE
+    - FU-SHARC
+    - FU-ADSP2146X
+    - FU-TOOLS
+    relatedControls:
+    - CTRL-PROVENANCE-SCAN
+  - id: RISK-SIM-NO-REQUIREMENT
+    title: Functions that serve no requirement
+    statement: A few functions (source-level debugger and profiler, the speed benchmark, the lint ratchet) serve no approved
+      requirement, so they carry no TRLC-LINKS; each is either a requirement gap or code that can go.
+    status: open
+    likelihood: low
+    impact: low
+    response: mitigate
+    owner: ACT-OWNER
+  - id: RISK-SIM-AI-DECIDES
+    title: Decisions and requirement approvals made by AI agents are wrong
+    statement: Under the AI decides option (ADR-SIM-MODEL-TIER), AI agents accept decisions and approve requirements of
+      this model without a person's review first; a wrong design choice, or a requirement approved with a wrong or weakened
+      meaning, then stands in the model and the code until the owner audits it.
+    status: open
+    likelihood: medium
+    impact: medium
+    response: mitigate
+    rationale: 'Every record an AI agent makes is listed as an acceptance.ai_decided warning for the owner''s audit; risks,
+      threat scenarios, tier and information-class decisions and the tier decision itself stay accepted by a person only;
+      the owner turns the option off with AI decides: no in ADR-SIM-MODEL-TIER.'
+  poamItems:
+  - id: POAM-SIM-NO-REQUIREMENT
+    riskRef: RISK-SIM-NO-REQUIREMENT
+    milestone: tier:product
+    status: planned
+    dueDate: '2027-03-31'
+    responsibleRole: ACT-OWNER
+    reason: Every other function carries TRLC-LINKS to the requirement it implements or verifies. The functions in these
+      files serve no approved requirement; the owner decides per file whether a requirement is missing or the code goes.
+      One entry per file, so a new unlinked function anywhere else is an error.
+    artifacts:
+    - path: crates/sharc/src/dap.rs
+      description: 'SHARC source-level debugger (Debug Adapter Protocol server): no requirement covers a DAP debugger (REQ-SIM-043
+        is the GDB stub).'
+    - path: crates/sharc/src/json.rs
+      description: JSON reader and writer of the DAP server and the profiler output.
+    - path: crates/sharc/src/profile.rs
+      description: 'SHARC function, line and loop profiler: no profiling requirement.'
+    - path: crates/sharc/tests/debugger.rs
+      description: Tests of the DAP debugger and the profiler above.
+    - path: crates/sharc-tools/src/bin/sharc-dbg.rs
+      description: Command-line front end of the SHARC debugger.
+    - path: crates/sharc/examples/bench.rs
+      description: 'SHARC speed benchmark: no performance requirement.'
+    - path: scripts/lint-ratchet.py
+      description: Clippy lint ratchet (repository tooling, no product requirement).
+    defers:
+    - code: code.missing_trlc_link
+      path: crates/sharc/src/dap.rs
+    - code: code.missing_trlc_link
+      path: crates/sharc/src/json.rs
+    - code: code.missing_trlc_link
+      path: crates/sharc/src/profile.rs
+    - code: code.missing_trlc_link
+      path: crates/sharc/tests/debugger.rs
+    - code: code.missing_trlc_link
+      path: crates/sharc-tools/src/bin/sharc-dbg.rs
+    - code: code.missing_trlc_link
+      path: crates/sharc/examples/bench.rs
+    - code: code.missing_trlc_link
+      path: scripts/lint-ratchet.py
+  controlVerifications:
+  - id: CV-VER-MANUAL-TESTS
+    controlRef: CTRL-VER-MANUAL-TESTS
+    method: test
+    status: not-run
+    owner: ACT-MAINTAINER
+    findings:
+    - Strategy defined; no crate has reported results yet.
+  - id: CV-VER-DIFFERENTIAL
+    controlRef: CTRL-VER-DIFFERENTIAL
+    method: test
+    status: not-run
+    owner: ACT-MAINTAINER
+    findings:
+    - Strategy defined; no crate has reported results yet.
+  - id: CV-VER-OWN-FIRMWARE
+    controlRef: CTRL-VER-OWN-FIRMWARE
+    method: test
+    status: not-run
+    owner: ACT-MAINTAINER
+    findings:
+    - Strategy defined; no crate has reported results yet.
+  - id: CV-PROVENANCE-SCAN
+    controlRef: CTRL-PROVENANCE-SCAN
+    method: audit
+    status: not-run
+    owner: ACT-MAINTAINER
+    findings:
+    - Strategy defined; no crate has reported results yet.
+  - id: CV-DETERMINISM-CHECK
+    controlRef: CTRL-DETERMINISM-CHECK
+    method: test
+    status: not-run
+    owner: ACT-MAINTAINER
+    findings:
+    - Strategy defined; no crate has reported results yet.

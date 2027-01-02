@@ -1,0 +1,77 @@
+{
+  "schema": "engmod-health-baseline/1",
+  "entries": [
+    {
+      "path": "crates/adsp2146x/src/spi.rs",
+      "function": "Adsp2146x.master_continue",
+      "code": "health.complex_method",
+      "value": 8
+    },
+    {
+      "path": "crates/sharc/src/fast.rs",
+      "function": "JitKey.fits",
+      "code": "health.complex_conditional",
+      "value": 3
+    },
+    {
+      "path": "crates/sharc/src/fast.rs",
+      "function": "Sharc.guard_range",
+      "code": "health.complex_method",
+      "value": 9
+    },
+    {
+      "path": "crates/sharc/tests/differential.rs",
+      "function": "Gen.dsp_loops",
+      "code": "health.complex_method",
+      "value": 9
+    },
+    {
+      "path": "crates/sharc/tests/differential.rs",
+      "function": "Gen.dsp_loops",
+      "code": "health.deep_nesting",
+      "value": 3
+    },
+    {
+      "path": "crates/sharc/tests/differential.rs",
+      "function": "assert_same_memory",
+      "code": "health.bumpy_road",
+      "value": 2
+    },
+    {
+      "path": "crates/sim-board/src/snaptext.rs",
+      "function": "'a mut Lines.serialize_newtype_variant",
+      "code": "health.excess_arguments",
+      "value": 4
+    },
+    {
+      "path": "crates/sim-board/src/snaptext.rs",
+      "function": "'a mut Lines.serialize_newtype_variant",
+      "code": "health.primitive_obsession",
+      "value": 3
+    },
+    {
+      "path": "crates/sim-board/src/snaptext.rs",
+      "function": "'a mut Lines.serialize_struct_variant",
+      "code": "health.excess_arguments",
+      "value": 4
+    },
+    {
+      "path": "crates/sim-board/src/snaptext.rs",
+      "function": "'a mut Lines.serialize_struct_variant",
+      "code": "health.primitive_obsession",
+      "value": 4
+    },
+    {
+      "path": "crates/sim-board/src/snaptext.rs",
+      "function": "'a mut Lines.serialize_tuple_variant",
+      "code": "health.excess_arguments",
+      "value": 4
+    },
+    {
+      "path": "crates/sim-board/src/snaptext.rs",
+      "function": "'a mut Lines.serialize_tuple_variant",
+      "code": "health.primitive_obsession",
+      "value": 4
+    }
+  ]
+}

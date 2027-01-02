@@ -1,0 +1,65 @@
+{
+  "schema": "engmod-kani-results/1",
+  "kaniVersion": "0.68.0",
+  "cbmcVersion": "6.11.0",
+  "harnesses": [
+    {
+      "crate": "sharc",
+      "crateDir": "../crates/sharc",
+      "harness": "proofs::circular_modify_stays_in_buffer",
+      "file": "../crates/sharc/src/proofs.rs",
+      "line": 19,
+      "verdict": "successful",
+      "checks": 17,
+      "failedChecks": 0,
+      "unreachableChecks": 0,
+      "covers": {
+        "total": 3,
+        "satisfied": 3,
+        "unsatisfiable": 0,
+        "unreachable": 0
+      },
+      "sourceSha256": "ddb2c71f29c9dba54a7a88fba5e2e2903cd515017dac549aef3c6435a761e50f"
+    },
+    {
+      "crate": "sharc",
+      "crateDir": "../crates/sharc",
+      "harness": "proofs::internal_address_resolves_inside_a_block",
+      "file": "../crates/sharc/src/proofs.rs",
+      "line": 76,
+      "verdict": "successful",
+      "checks": 65,
+      "failedChecks": 0,
+      "unreachableChecks": 0,
+      "covers": {
+        "total": 3,
+        "satisfied": 3,
+        "unsatisfiable": 0,
+        "unreachable": 0
+      },
+      "unwind": 2,
+      "unwindSource": "attribute",
+      "sourceSha256": "ddb2c71f29c9dba54a7a88fba5e2e2903cd515017dac549aef3c6435a761e50f"
+    },
+    {
+      "crate": "sharc",
+      "crateDir": "../crates/sharc",
+      "harness": "proofs::normal_word_bounds_match_physical_sram",
+      "file": "../crates/sharc/src/proofs.rs",
+      "line": 99,
+      "verdict": "successful",
+      "checks": 126,
+      "failedChecks": 0,
+      "unreachableChecks": 13,
+      "covers": {
+        "total": 2,
+        "satisfied": 2,
+        "unsatisfiable": 0,
+        "unreachable": 0
+      },
+      "unwind": 5,
+      "unwindSource": "attribute",
+      "sourceSha256": "ddb2c71f29c9dba54a7a88fba5e2e2903cd515017dac549aef3c6435a761e50f"
+    }
+  ]
+}

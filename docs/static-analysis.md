@@ -106,4 +106,9 @@ Never suppress a whole crate or file to get CI green: add the lint to the ratche
   pure code for every input within the stated bounds. Harnesses live in `src/proofs.rs` of their
   crate (`#[cfg(kani)]`): the SHARC circular-buffer post-modify and the SHARC internal memory map
   (`sharc`, without `jit`; the instruction decoder is proved in the toolchain's sharc-isa).
-  `cfg(kani)` is declared in `[workspace.lints.rust]`.
+  Each run is recorded with `engkani record` in `model/generated/kani/results.json`; the weekly job checks
+  that the committed record is the one its run produces. `cfg(kani)` is declared in `[workspace.lints.rust]`.
+- Behavior machines (`scripts/quint.sh`, CI job `model`): the state machines of `model/behavior.yml` as Quint
+  modules in `model/generated/quint/`, with their invariants.
+- Code health (`enghealth`, CI job `model`): the scan at tier product with the accepted debt in
+  `model/health-baseline.json`.
