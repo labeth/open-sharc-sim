@@ -69,7 +69,7 @@ def local_behavior(part):
 def make_local(directory):
     """Rewrite the three files that can name another model."""
     files = {n: Path(directory) / f"{n}.yml" for n in ("engmod", "architecture", "behavior")}
-    models = {n: yaml.load(p.read_text(), Loader=Loader) for n, p in files.items()}
+    models = {n: yaml.load(p.read_text(), Loader=Loader) for n, p in files.items()}  # noqa: S506  Loader is a SafeLoader
     models["engmod"]["dependencies"] = []
     models["architecture"]["architecture"].pop("composition", None)
     models["behavior"]["behavior"] = local_behavior(models["behavior"]["behavior"])
