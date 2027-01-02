@@ -172,6 +172,7 @@ size and contents fit one, and `x NAME N f40` shows N of them:
 | `crates/sharc` | the SHARC core: computation units, register files, address generators, sequencer, interrupts, internal memory, SHARC+ (`plus`), a reference interpreter, a fast path (predecoded blocks and a Cranelift loop JIT), the GDB and DAP debug servers and the profiler |
 | `crates/adsp2146x` | the ADSP-2146x on-chip peripherals: DMA, SPI, serial ports, signal routing unit, PCG, ASRC, S/PDIF, UART, TWI, link ports, timers, external port (DDR2/AMI), FIR/IIR accelerators |
 | `crates/sim-core` | time base, clocks, event scheduler and the signal types chips exchange (MIT) |
+| `crates/sim-board` | what simulated boards share beyond that: the pins a chip has driven, a state as text, an SD card on a bus |
 | `crates/sharc-tools` | `sharc-dbg` (run and debug), `sharc-dis` (disassembler), `sharc-runlog-diff` (compare the fast path against the reference interpreter, instruction by instruction; ADSP-2146x only, the SHARC+ core has no fast path) |
 | `crates/repo-policy` | tests that check this repository against its own rules |
 
@@ -202,7 +203,21 @@ should be run again.
   5-30..5-32, EE-345 listing 7), and clearing `SYSCTL.IMDW0` inside `FINAL_INIT` halted on
   internal ROM/reserved space. Fixed in every execution tier.
 
-Neither point has been checked on a chip. `crates/sharc/tests/dual.s` asks a chip about the first.
+Corrected in January 2027; the first four concern the fast tiers only, which now give what single
+steps of the reference interpreter give:
+
+- **A bus event in the middle of a block.** When the block's first access to external memory made an
+  event fall due within the same block, the event was handled some cycles late.
+- **`TCOUNT` written while the core timer runs.** The timer's end was reckoned from the old count.
+- **`MODIFY` with `CBUFEN` clear in a compiled loop.** The index did not wrap; it wraps, whatever
+  `CBUFEN` says.
+- **A compiled loop whose `DO` was rewritten from `FOREVER` to a count.** It ran on without an end.
+- **An undefined opcode in external memory** pays the time of its fetch, as every other instruction.
+- **The peripherals of the ADSP-2146x**: the ends of DMA transfers, a serial port that is flushed or
+  cut off in a frame, the accelerators' times by the published errata, and points of the IDP, ASRC,
+  PCG, SPI, TWI, UART and FFT units. The tests in `crates/adsp2146x/src/tests*.rs` name each with its page.
+
+None of these points has been checked on a chip. `crates/sharc/tests/dual.s` asks a chip about the first.
 
 ## Status
 

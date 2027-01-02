@@ -13,7 +13,6 @@ reason = "every public type is Debug, so test failures and logs can show it"
 crates = ["*"]
 [workspace.lint.baseline]
 "adsp2146x" = 2
-"sharc" = 6
 "sim-core" = 1
 
 [[workspace.lint]]
@@ -28,17 +27,17 @@ crates = ["*"]
 name = "clippy::cast_possible_truncation"
 added = "2026-11-27"
 reason = "register and bus models: a silent truncating `as` hides wrong widths"
-crates = ["sharc", "adsp2146x", "sim-core"]
+crates = ["sharc", "adsp2146x", "sim-core", "sim-board"]
 [workspace.lint.baseline]
-"adsp2146x" = 270
-"sharc" = 162
+"adsp2146x" = 269
+"sharc" = 147
 "sim-core" = 7
 
 [[workspace.lint]]
 name = "clippy::cast_sign_loss"
 added = "2026-11-27"
 reason = "register and bus models: a signed value cast to unsigned is usually a bug"
-crates = ["sharc", "adsp2146x", "sim-core"]
+crates = ["sharc", "adsp2146x", "sim-core", "sim-board"]
 [workspace.lint.baseline]
-"adsp2146x" = 60
-"sharc" = 58
+"adsp2146x" = 59
+"sharc" = 57

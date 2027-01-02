@@ -98,7 +98,7 @@ Never suppress a whole crate or file to get CI green: add the lint to the ratche
   `// SAFETY:` comment).
 - Ratchet: `missing_debug_implementations`, `multiple_unsafe_ops_per_block` (all crates);
   `cast_possible_truncation` and `cast_sign_loss` in the CPU and peripheral models (`sharc`,
-  `adsp2146x`, `sim-core`).
+  `adsp2146x`, `sim-core`, `sim-board`).
 - Miri (`scripts/miri.sh`): the SHARC interpreter without its `jit` feature (the Cranelift tier
   cannot run under Miri).
 - Kani proofs (`scripts/kani.sh`, weekly CI job `kani`; install once with

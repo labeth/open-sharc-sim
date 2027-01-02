@@ -1,8 +1,11 @@
 # Architecture
 
 - `sim-core`: the time base (picoseconds, `Ps`), clocks, the event scheduler (`sched`) and the
-  signal and port types chips use to talk to each other (`signal`, `usb`, `serial_flash`, `sd`).
-  It has no dependencies, so any chip model or board can use it.
+  signal and port types chips use to talk to each other (`signal`, `usb`, `serial_flash`).
+  It has no dependencies, so any chip model or board can use it. It is MIT.
+- `sim-board`: what simulated boards share beyond time and signals: the pins that a chip has driven
+  (`driven`), a state as text for comparisons (`snaptext`, feature `snapshot`) and the SD card on a
+  bus (`sd`). It is GPL-3.0-or-later and thus apart from `sim-core`.
 - `sharc-chip`: the single data-driven description (`Chip`, `ChipSpec`) of every simulated SHARC
   processor — internal SRAM/ROM blocks, IVT bases, ISA and condition-code differences, PLL/clock
   tables, external memory controller parameters, peripheral presence/masks and boot modes — each

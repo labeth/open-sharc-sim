@@ -159,27 +159,37 @@ fn registry_crate(pkg: &str) -> Option<&str> {
     pkg.contains("source = \"registry+").then_some(name)
 }
 
+/// The text of a file that a check needs: without it nothing would be compared.
+// TRLC-LINKS: REQ-SIM-070
+fn needed_text(path: &std::path::Path) -> String {
+    fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
 // TRLC-LINKS: REQ-SIM-070
 #[test]
 fn dependencies_recorded() {
     let root = repo_root();
-    let Ok(lock) = fs::read_to_string(root.join("Cargo.lock")) else {
-        return;
-    };
     // A crate pulled in through a sibling repository's path dependency is recorded by that sibling.
-    let mut listed = fs::read_to_string(root.join("docs/third-party.md")).unwrap_or_default();
+    let mut listed = needed_text(&root.join("docs/third-party.md"));
     for sib in SIBLINGS {
-        listed += &fs::read_to_string(root.join("..").join(sib).join("docs/third-party.md"))
-            .unwrap_or_default();
+        listed += &needed_text(&root.join("..").join(sib).join("docs/third-party.md"));
     }
-    let mut missing: Vec<String> = lock
-        .split("[[package]]")
-        .filter_map(registry_crate)
-        .filter(|name| !listed.contains(&format!("`{name}`")))
-        .map(str::to_string)
-        .collect();
-    missing.sort();
-    missing.dedup();
+    let files = tracked_files();
+    let locks: Vec<_> = files.iter().filter(|f| f.ends_with("Cargo.lock")).collect();
+    assert!(!locks.is_empty(), "no Cargo.lock is tracked");
+    let mut missing = Vec::new();
+    for f in locks {
+        let lock = needed_text(&root.join(f));
+        let crates: Vec<&str> = lock
+            .split("[[package]]")
+            .filter_map(registry_crate)
+            .collect();
+        assert!(!crates.is_empty(), "{f}: no registry crate found");
+        let unlisted = crates
+            .iter()
+            .filter(|c| !listed.contains(&format!("`{c}`")));
+        missing.extend(unlisted.map(|c| format!("{f}: {c}")));
+    }
     assert!(
         missing.is_empty(),
         "registry crates missing from docs/third-party.md: {missing:?}"
