@@ -1,13 +1,14 @@
 //! Lockstep check on the benchmark kernels (`examples/common/kernels.rs`): the reference interpreter and
 //! the fast tiers (blocks, and blocks with the JIT) run the same program in the same run chunks;
 //! after every chunk the cycle count, the instruction count and the core state hash
-//! (`exec::state_hash`) must agree. Whole programs on a board: `SHARC_RUNLOG` and
+//! (`exec::state_hash`) must agree, every few chunks also the whole core and memory
+//! (`exec::full_hash`). Whole programs on a board: `SHARC_RUNLOG` and
 //! `sharc-runlog-diff` (crates/sharc-tools).
 
 #[path = "../examples/common/kernels.rs"]
 mod kernels;
 
-use sharc::exec::state_hash;
+use sharc::exec::{full_hash, state_hash};
 use sharc::{NullBus, Sharc};
 
 /// A core with `prog` at `base` on the reference interpreter (`slow`) or the fast tiers.
@@ -47,6 +48,13 @@ fn lockstep(name: &str, jit: bool) {
             a.core.pc,
             b.core.pc
         );
+        if k % 16 == 0 {
+            assert_eq!(
+                full_hash(&a),
+                full_hash(&b),
+                "{name} jit={jit} run {k}: whole state"
+            );
+        }
     }
 }
 

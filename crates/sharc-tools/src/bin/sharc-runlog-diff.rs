@@ -35,6 +35,7 @@ fn kind(k: u8) -> &'static str {
         1 => "step",
         2 => "block",
         3 => "general",
+        4 => "full",
         _ => "?",
     }
 }

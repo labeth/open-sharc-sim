@@ -318,6 +318,12 @@ impl CodeSpan {
 
 impl InternalMem {
     // TRLC-LINKS: REQ-SIM-002
+    /// Feed every word of the four blocks to `h`.
+    pub fn hash_contents(&self, h: &mut impl std::hash::Hasher) {
+        std::hash::Hash::hash(&self.blocks, h);
+    }
+
+    // TRLC-LINKS: REQ-SIM-002
     /// The region of a short location in this memory's chip map.
     #[inline]
     fn region_at(&self, b: usize, s: usize) -> Region {

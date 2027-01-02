@@ -706,10 +706,15 @@ struct RunBudget {
 /// compares two). A record per `run` return, and inside the cycle window
 /// `SHARC_RUNLOG_FINE=from-to` also per instruction (reference), per block and per general-path
 /// instruction (fast tiers). Record: cycles u64, instructions u64, PC u32, kind u8, state hash
-/// u64, little-endian (29 bytes).
+/// u64, little-endian (29 bytes). With `SHARC_RUNLOG_FULL=cycles` every `run` return that enters
+/// another span of that many cycles also writes a record with the hash of the whole core state
+/// and internal memory (`full_hash`), for comparing two builds.
 pub struct RunLog {
     w: std::io::BufWriter<std::fs::File>,
     fine: (u64, u64),
+    /// The cycles between two `RunLog::FULL` records (0: none), and the span of the last one.
+    full: u64,
+    span: u64,
 }
 
 impl RunLog {
@@ -717,6 +722,7 @@ impl RunLog {
     pub const STEP: u8 = 1;
     pub const BLOCK: u8 = 2;
     pub const GENERAL: u8 = 3;
+    pub const FULL: u8 = 4;
     pub const RECORD: usize = 29;
 
     // TRLC-LINKS: REQ-SIM-002
@@ -735,10 +741,20 @@ impl RunLog {
                 Some((a.parse().ok()?, b.parse().ok()?))
             })
             .unwrap_or((0, 0));
+        let full = std::env::var("SHARC_RUNLOG_FULL").ok();
         Some(Box::new(RunLog {
             w: std::io::BufWriter::new(f),
             fine,
+            full: full.and_then(|s| s.parse().ok()).unwrap_or(0),
+            span: 0,
         }))
+    }
+
+    // TRLC-LINKS: REQ-SIM-002
+    /// Whether a `RunLog::FULL` record is due at `cycles`.
+    fn full_due(&mut self, cycles: u64) -> bool {
+        let span = cycles.checked_div(self.full).unwrap_or(0);
+        std::mem::replace(&mut self.span, span) != span
     }
 
     // TRLC-LINKS: REQ-SIM-002
@@ -795,6 +811,30 @@ pub fn state_hash(c: &Core) -> u64 {
     (c.ssp, c.idle, c.latent.len()).hash(&mut h);
     c.delay.map(|d| (d.slots, d.target)).hash(&mut h);
     h.finish()
+}
+
+/// Hashes the text written to it.
+struct TextHash(std::collections::hash_map::DefaultHasher);
+
+impl std::fmt::Write for TextHash {
+    // TRLC-LINKS: REQ-SIM-002
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        std::hash::Hasher::write(&mut self.0, s.as_bytes());
+        Ok(())
+    }
+}
+
+// TRLC-LINKS: REQ-SIM-002
+/// Hash of everything `state_hash` leaves out as well: every field of the core (instruction
+/// cache, hazard sources, condition history, clock, timer) and the internal memory. Equal in
+/// every tier and in every build that simulates the same.
+pub fn full_hash(s: &Sharc) -> u64 {
+    use std::fmt::Write;
+    use std::hash::Hasher;
+    let mut h = TextHash(Default::default());
+    let _ = write!(h, "{:?}", s.core);
+    s.side.mem.hash_contents(&mut h.0);
+    h.0.finish()
 }
 
 /// A program-structure rule of the PGR (hardware loops, chapter 4).
@@ -1166,7 +1206,28 @@ impl Sharc {
             r
         };
         self.log_state(RunLog::RUN);
+        self.log_full();
         r
+    }
+
+    // TRLC-LINKS: REQ-SIM-002
+    /// Append the hash of the whole state to the run log when one is due
+    /// (`SHARC_RUNLOG_FULL`).
+    fn log_full(&mut self) {
+        let cycles = self.side.cycles;
+        if !self.runlog.as_mut().is_some_and(|l| l.full_due(cycles)) {
+            return;
+        }
+        let r = RunRecord {
+            cycles,
+            insns: self.core.insns,
+            pc: self.core.pc,
+            kind: RunLog::FULL,
+            hash: full_hash(self),
+        };
+        if let Some(l) = &mut self.runlog {
+            l.write(&r);
+        }
     }
 
     // TRLC-LINKS: REQ-SIM-002
