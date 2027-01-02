@@ -186,7 +186,9 @@ fn shape_supported(s: Shape) -> bool {
         | Shape::Jump(_)
         | Shape::JumpDb { .. }
         | Shape::Ureg { .. }
-        | Shape::XMove { .. } => false,
+        | Shape::XMove { .. }
+        | Shape::Rframe
+        | Shape::Clock { .. } => false,
     }
 }
 

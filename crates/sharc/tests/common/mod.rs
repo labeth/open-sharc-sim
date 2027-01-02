@@ -100,6 +100,9 @@ fn data_move(x: Xfer, u: Ureg, addr: Addr) -> Move {
 pub fn nop() -> u64 {
     ctl(FormId::T21a, T, Kind::Nop)
 }
+pub fn rframe() -> u64 {
+    ctl(FormId::T25aRframe, T, Kind::Rframe)
+}
 pub fn idle() -> u64 {
     ctl(FormId::T22aIdle, T, Kind::Idle)
 }

@@ -57,7 +57,7 @@ pub(crate) enum Shape {
     Moves([Option<FMove>; 2]),
     /// `ureg = data` for a data, I, M, L or B register (type 17).
     LoadImm(Ureg, u32),
-    /// Optional compute with `Rd = Rs` (type 5, data registers).
+    /// Optional compute with `Rd = Rs` (type 5, data registers; also conditional).
     Xfer {
         dst: u8,
         src: u8,
@@ -78,8 +78,9 @@ pub(crate) enum Shape {
         dst: Ureg,
         src: Ureg,
     },
-    /// Optional compute with one DM move of an I, M or L register (any addressing), or of a
-    /// data register at an absolute address (types 3, 14, 15; not LW).
+    /// Optional compute with one DM move of an I, M or L register (any addressing), of a data
+    /// register at an absolute address, or a store of the PC (a call's return address; SISD)
+    /// (types 3, 14, 15; not LW).
     XMove {
         write: bool,
         addr: Addr,
@@ -92,16 +93,27 @@ pub(crate) enum Shape {
         t: sharc_isa::Target,
         cj: bool,
     },
+    /// `RFRAME`: I7 = I6, I6 = DM(0, I6) (type 25; internal memory).
+    Rframe,
+    /// Optional compute with `Rd = EMUCLK` (type 5; SISD).
+    Clock {
+        dst: u8,
+    },
 }
 
 // TRLC-LINKS: REQ-SIM-002, REQ-SIM-090
 pub(crate) fn classify(i: &Insn) -> Shape {
     let s = classify_body(i);
-    // conditional: computes, data moves and jumps (types 2, 3, 4, 8; PGR table 4-50)
+    // conditional: computes, data moves, data register transfers and jumps (types 2, 3, 4, 5,
+    // 8; PGR table 4-50)
     if !i.cond.is_true()
         && !matches!(
             s,
-            Shape::Comp | Shape::Moves(_) | Shape::Jump(_) | Shape::JumpDb { cj: false, .. }
+            Shape::Comp
+                | Shape::Moves(_)
+                | Shape::Xfer { .. }
+                | Shape::Jump(_)
+                | Shape::JumpDb { cj: false, .. }
         )
     {
         return Shape::General;
@@ -119,6 +131,7 @@ fn classify_body(i: &Insn) -> Shape {
         Kind::Nop | Kind::LoadImm { .. } => imm_shape(i),
         Kind::Branch { .. } | Kind::Cjump(_) => branch_shape(i),
         Kind::UregMove { .. } | Kind::Modify { .. } => register_shape(i),
+        Kind::Rframe if i.op == Op::None => Shape::Rframe,
         _ => Shape::General,
     }
 }
@@ -185,6 +198,10 @@ fn register_shape(i: &Insn) -> Shape {
             src: src.index(),
         },
         Kind::UregMove { dst, src } if dim(dst) && dim(src) => Shape::Ureg { dst, src },
+        Kind::UregMove {
+            dst,
+            src: Ureg::EMUCLK,
+        } if dst.is_dreg() => Shape::Clock { dst: dst.index() },
         Kind::Modify {
             is,
             id,
@@ -284,7 +301,8 @@ fn xmove(i: &Insn) -> Shape {
 }
 
 // TRLC-LINKS: REQ-SIM-002
-/// A DM move (not LW) of an I, M or L register, or of a data register at an absolute address.
+/// A DM move (not LW) of an I, M or L register, or of a data register at an absolute address, or
+/// a store of the PC.
 fn xmove_reg_ok(m: &sharc_isa::Move, u: Ureg) -> bool {
     if m.lw || m.pm {
         return false;
@@ -292,7 +310,7 @@ fn xmove_reg_ok(m: &sharc_isa::Move, u: Ureg) -> bool {
     if u.is_dreg() {
         return matches!(m.addr, Addr::Abs(_));
     }
-    matches!(u.group(), 1..=3)
+    matches!(u.group(), 1..=3) || (u == Ureg::PC && m.write)
 }
 
 // TRLC-LINKS: REQ-SIM-002
@@ -381,6 +399,7 @@ fn dw_of(s: Shape) -> [u16; 4] {
     match s {
         Shape::Modify { id, .. } => w[0] |= 1 << id,
         Shape::JumpDb { cj: true, .. } => w[0] |= 1 << 6,
+        Shape::Rframe => w[0] |= 1 << 6 | 1 << 7,
         Shape::Ureg { dst, .. } => mark_dag(&mut w, dst),
         Shape::XMove {
             write: false, reg, ..
@@ -778,6 +797,9 @@ impl BlockRun {
     // TRLC-LINKS: REQ-SIM-002
     /// An `XMove` access of `reg` at `a` the block tier serves.
     fn xmove_ok(&self, a: u32, reg: Ureg, write: bool) -> bool {
+        if self.simd && reg == Ureg::PC {
+            return false;
+        }
         if self.ext_ok(a) {
             return true;
         }
@@ -1612,6 +1634,8 @@ impl Sharc {
                 r.lend == u32::MAX || !self.leaves_loop(u.pc, self.target(u.pc, t))
             }
             Shape::XMove { addr, reg, write } => self.xmove_ready(r, (addr, reg, write)),
+            Shape::Rframe => r.nw_ok(self.core.dag.i[6]),
+            Shape::Clock { .. } => !r.simd,
             _ => true,
         }
     }
@@ -1805,33 +1829,64 @@ impl Sharc {
     }
 
     // TRLC-LINKS: REQ-SIM-002
-    /// NOP, compute only, data register transfer, universal register transfer, MODIFY.
+    /// NOP, compute only, data register transfer, universal register transfer, MODIFY, RFRAME,
+    /// clock read.
     fn fast_register(&mut self, x: &mut UopRun) {
         match x.u.shape {
             Shape::Comp => self.fast_compute(x, (x.ex, x.ey)),
             Shape::Xfer { dst, src } => self.fast_xfer(x, dst, src),
             Shape::Ureg { dst, src } => self.fast_ureg(x, dst, src),
-            Shape::Modify { is, id, m, imm } => {
-                self.fast_compute(x, (true, x.simd));
-                let md = match m {
-                    Some(m) => self.core.dag.m[m as usize],
-                    None => imm.cast_unsigned(),
-                };
-                let v = self.core.dag_update(is as usize, md, true);
-                self.core.dag.i[id as usize] = v;
-            }
+            Shape::Modify { is, id, m, imm } => self.fast_modify(x, (is, id), (m, imm)),
+            Shape::Rframe => self.fast_rframe(),
+            Shape::Clock { dst } => self.fast_clock(x, dst),
             _ => {}
         }
     }
 
     // TRLC-LINKS: REQ-SIM-002
-    /// `Rd = Rs` with an optional compute (the sources read before it).
+    /// `id = MODIFY(is, m or imm)` with an optional compute.
+    fn fast_modify(&mut self, x: &UopRun, (is, id): (u8, u8), (m, imm): (Option<u8>, i32)) {
+        self.fast_compute(x, (true, x.simd));
+        let md = match m {
+            Some(m) => self.core.dag.m[m as usize],
+            None => imm.cast_unsigned(),
+        };
+        let v = self.core.dag_update(is as usize, md, true);
+        self.core.dag.i[id as usize] = v;
+    }
+
+    // TRLC-LINKS: REQ-SIM-002
+    /// RFRAME (`exec_rframe`): I7 = I6, I6 = DM(0, I6) (internal memory, checked).
+    fn fast_rframe(&mut self) {
+        let i6 = self.core.dag.i[6];
+        let (b, s) = self.side.mem.nw32_ram(i6).expect("checked");
+        self.core.dag.i[7] = i6;
+        self.core.dag.i[6] = self.side.mem.rd32(b, s);
+    }
+
+    // TRLC-LINKS: REQ-SIM-002, REQ-SIM-010
+    /// `Rd = EMUCLK` with an optional compute (SISD, checked): the clock at the start of the
+    /// instruction. Counted for the poll detection, as `reads_clock` counts it elsewhere.
+    // the register is the low half of the 64-bit clock
+    #[allow(clippy::cast_possible_truncation)]
+    fn fast_clock(&mut self, x: &UopRun, dst: u8) {
+        self.clock_reads += 1;
+        let v = self.core.emuclk.wrapping_add(x.acc) as u32;
+        self.fast_compute(x, (true, false));
+        self.core.pe[0].r[dst as usize] = u64::from(v) << 8;
+    }
+
+    // TRLC-LINKS: REQ-SIM-002
+    /// `Rd = Rs` with an optional compute (the sources read before it), each PE where its
+    /// condition holds.
     fn fast_xfer(&mut self, x: &UopRun, dst: u8, src: u8) {
         let v = self.core.pe[0].r[src as usize];
         let vy = self.core.pe[1].r[src as usize];
-        self.fast_compute(x, (true, x.simd));
-        self.core.pe[0].r[dst as usize] = v;
-        if x.simd {
+        self.fast_compute(x, (x.ex, x.ey));
+        if x.ex {
+            self.core.pe[0].r[dst as usize] = v;
+        }
+        if x.ey {
             self.core.pe[1].r[dst as usize] = vy;
         }
     }

@@ -251,8 +251,8 @@ struct Gen<'a> {
 /// One kind of DAG traffic.
 type Traffic = fn(&mut Gen<'_>, &Regs);
 
-/// The kinds of DAG traffic, chosen by a random number below 11.
-const TRAFFIC: [Traffic; 11] = [
+/// The kinds of DAG traffic, one chosen at random.
+const TRAFFIC: [Traffic; 14] = [
     |g, x| g.index_copy(x),
     |g, x| g.index_through_dreg(x),
     |g, x| g.modifier_through_dreg(x),
@@ -264,6 +264,9 @@ const TRAFFIC: [Traffic; 11] = [
     |g, x| g.dreg_through_dag(x),
     |g, x| g.pointer_reload_post_modify(x),
     |g, x| g.dag_store_post_modify(x),
+    |g, x| g.frame_return(x),
+    |g, x| g.pc_store(x.jd),
+    |g, x| g.clock_read(x.k),
 ];
 
 impl Gen<'_> {
@@ -296,7 +299,7 @@ impl Gen<'_> {
             blen,
             off,
         };
-        TRAFFIC[self.r.pick::<usize>(11)](self, &regs);
+        TRAFFIC[self.r.pick::<usize>(TRAFFIC.len() as u64)](self, &regs);
     }
 
     /// A pointer stored, then loaded back through a post-modified index register; sometimes
@@ -306,6 +309,27 @@ impl Gen<'_> {
         let m = small(self.r, 8);
         self.push(pre_imm(DM_WRITE, Ureg::i(i), (g.jd, 0)));
         self.push(mem3((T, Op::None), DM_READ, (Ureg::i(i), post(g.jd, m))));
+    }
+
+    /// The end of a C function: RFRAME (I7 = I6, I6 = DM(0, I6)) from a frame whose first word
+    /// holds an address of I6's buffer.
+    fn frame_return(&mut self, g: &Regs) {
+        let (b, l) = buffer(6);
+        let to = b + self.r.pick::<u32>(l as u64);
+        self.push(li(Ureg::r(g.k), to));
+        self.push(pre_imm(DM_WRITE, Ureg::r(g.k), (6, 0)));
+        self.push(rframe());
+    }
+
+    /// The return address of a C call stored through DM index register `i`.
+    fn pc_store(&mut self, i: u8) {
+        let m = small(self.r, 8);
+        self.push(mem3((T, Op::None), DM_WRITE, (Ureg::PC, post(i, m))));
+    }
+
+    /// The emulation clock read into R`k`.
+    fn clock_read(&mut self, k: u8) {
+        self.push(mov(Ureg::r(k), Ureg::EMUCLK));
     }
 
     /// DAG registers stored through a post-modified index register.
@@ -499,8 +523,12 @@ impl Gen<'_> {
             Jk::Indirect(i, _) if self.r.below(4) != 0 => self.push(li(Ureg::i(i), buffer(i).0)),
             Jk::Indirect(..) => self.push_random(),
             Jk::Plain => {}
-            _ if self.r.below(4) != 0 => self.push_random(),
-            _ => {}
+            _ => match self.r.below(6) {
+                0 => {}
+                1 => self.pc_store(7),
+                2 => self.clock_read(3),
+                _ => self.push_random(),
+            },
         }
     }
 
@@ -1074,6 +1102,53 @@ fn jit_matches_interpreter_on_random_dsp_loops() {
 }
 
 /// Code written while it is cached: the block is revalidated (or rebuilt) after the write.
+/// A C call and return in a loop: the return address stored in a delay slot of CJUMP, the clock
+/// read in the function, a conditional register move, and RFRAME in the last delay slot of the
+/// return. All of it runs in blocks.
+// TRLC-LINKS: REQ-SIM-002, REQ-SIM-010, REQ-SIM-090
+#[test]
+fn c_calls_run_in_blocks() {
+    let (none, db) = ([None, None], true);
+    let call = sharc_isa::Target::Abs(CODE + 7);
+    let back = sharc_isa::Target::Indirect { i: 12, m: 14 };
+    let push = |u| mem3((T, Op::None), DM_WRITE, (u, post(7, 7)));
+    let prog = [
+        do_lce(100, 5),
+        insn(FormId::T25a, (T, Op::None), (none, Kind::Cjump(call))),
+        push(Ureg::r(2)),
+        push(Ureg::PC),
+        mov_if(Cond(1), Ureg::r(5), Ureg::r(0)), // LT: not taken
+        nop(),
+        idle(),
+        // the function: R0 = EMUCLK, back to the address after the store of the PC
+        mov(Ureg::r(0), Ureg::EMUCLK),
+        pre_imm(DM_READ, Ureg::i(12), (6, -1)),
+        insn(FormId::T9a, (T, Op::None), (none, branch(db, back))),
+        nop(),
+        rframe(),
+    ];
+    let mut a = machine(&prog);
+    for (u, v) in [
+        (Ureg::i(6), 0xB_2100),
+        (Ureg::i(7), 0xB_2100),
+        (Ureg::m(7), 0u32.wrapping_sub(1)),
+        (Ureg::m(14), 1),
+    ] {
+        a.set_reg(u, v);
+    }
+    let mut s = a.clone();
+    a.slow_only = true;
+    let xa = a.run(&mut NullBus, 20_000, None);
+    let xs = s.run(&mut NullBus, 20_000, None);
+    assert_eq!(xa, xs);
+    assert_eq!(sharc::exec::full_hash(&a), sharc::exec::full_hash(&s));
+    assert!(s.core.idle);
+    assert_eq!(s.reg(Ureg::i(7)), 0xB_2100);
+    assert!(s.reg(Ureg::r(0)) > 1000);
+    let t = s.stats;
+    assert!(t.general + t.step < 20, "{t:?}");
+}
+
 // TRLC-LINKS: REQ-SIM-002, REQ-SIM-090
 #[test]
 fn code_writes_invalidate_blocks() {
